@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+# local PGlite database files
+data/
+.pglite/
+*.log
+.DS_Store
