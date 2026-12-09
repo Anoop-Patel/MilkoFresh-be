@@ -1,6 +1,6 @@
-import { and, asc, desc, eq, gte, inArray, lt, lte, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { customers, orders, riders, riderSyncEvents } from '../../db/schema.js';
+import type { RiderDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { badRequest, notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -12,18 +12,17 @@ import { effectiveState, type OrderRow } from '../orders/views.js';
 import { getSettings } from '../settings/store.js';
 import type { Rider, RiderLeaderboardRow, RiderRoute, RiderShift, RiderSyncEvent, Settings, SyncDecision } from '../../types/api.js';
 
-type RiderRow = typeof riders.$inferSelect;
+type RiderRow = RiderDoc;
 
 async function customerCounts(ctx: Ctx) {
-  const rows = await ctx.db
-    .select({ riderId: customers.riderId, n: sql<number>`count(*)::int` })
-    .from(customers)
-    .groupBy(customers.riderId);
-  return new Map(rows.map((r) => [r.riderId, r.n]));
+  const rows = await ctx.db.Customer.find({ riderId: { $ne: null } }, { riderId: 1 }).lean();
+  const m = new Map<string | null, number>();
+  for (const r of rows) m.set(r.riderId, (m.get(r.riderId) ?? 0) + 1);
+  return m;
 }
 
 const toRider = (r: RiderRow, count: number): Rider => ({
-  id: r.id,
+  id: r._id,
   name: r.name,
   phone: r.phone,
   isActive: r.isActive,
@@ -33,8 +32,8 @@ const toRider = (r: RiderRow, count: number): Rider => ({
 });
 
 export async function listRiders(ctx: Ctx): Promise<Rider[]> {
-  const [rows, counts] = await Promise.all([ctx.db.select().from(riders).orderBy(asc(riders.createdAt), asc(riders.name)), customerCounts(ctx)]);
-  return rows.map((r) => toRider(r, counts.get(r.id) ?? 0));
+  const [rows, counts] = await Promise.all([ctx.db.Rider.find().sort({ createdAt: 1, name: 1 }).lean(), customerCounts(ctx)]);
+  return rows.map((r) => toRider(r, counts.get(r._id) ?? 0));
 }
 
 const riderSchema = z.object({
@@ -46,12 +45,12 @@ const riderSchema = z.object({
 
 export async function createRider(ctx: Ctx, body: unknown, actor: Actor): Promise<Rider> {
   const b = parse(riderSchema, body);
-  return ctx.db.transaction(async (tx) => {
-    const [dupe] = await tx.select({ id: riders.id }).from(riders).where(eq(riders.phone, b.phone));
-    if (dupe) throw badRequest('A rider with this phone already exists');
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    if (await tx.Rider.exists({ phone: b.phone })) throw badRequest('A rider with this phone already exists');
     const now = ctx.clock.now();
-    const [row] = await tx.insert(riders).values({ id: newId(), ...b, createdAt: now }).returning();
-    await writeAudit(tx, now, actor, { action: 'rider.create', entity: { type: 'rider', id: row.id, label: row.name }, summary: `Added rider ${row.name}` });
+    const row = (await tx.Rider.create({ _id: newId(), ...b, createdAt: now })).toObject();
+    await writeAudit(tx, now, actor, { action: 'rider.create', entity: { type: 'rider', id: row._id, label: row.name }, summary: `Added rider ${row.name}` });
     return toRider(row, 0);
   });
 }
@@ -66,14 +65,13 @@ export async function updateRider(ctx: Ctx, id: string, body: unknown, actor: Ac
     }).partial(),
     body ?? {},
   );
-  const result = await ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(riders).where(eq(riders.id, id));
+  const result = await withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const cur = await tx.Rider.findById(id).lean();
     if (!cur) throw notFound('Rider');
-    if (patch.phone && patch.phone !== cur.phone) {
-      const [dupe] = await tx.select({ id: riders.id }).from(riders).where(and(eq(riders.phone, patch.phone), ne(riders.id, id)));
-      if (dupe) throw badRequest('A rider with this phone already exists');
-    }
-    const [row] = Object.keys(patch).length ? await tx.update(riders).set(patch).where(eq(riders.id, id)).returning() : [cur];
+    if (patch.phone && patch.phone !== cur.phone && (await tx.Rider.exists({ phone: patch.phone, _id: { $ne: id } })))
+      throw badRequest('A rider with this phone already exists');
+    const row = Object.keys(patch).length ? (await tx.Rider.findOneAndUpdate({ _id: id }, { $set: patch }, { returnDocument: 'after' }).lean())! : cur;
     const changes = diff(cur as unknown as Record<string, unknown>, patch);
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'rider.update',
@@ -87,12 +85,11 @@ export async function updateRider(ctx: Ctx, id: string, body: unknown, actor: Ac
 }
 
 export async function getRoute(ctx: Ctx, riderId: string): Promise<RiderRoute> {
-  const [r] = await ctx.db.select({ id: riders.id }).from(riders).where(eq(riders.id, riderId));
-  if (!r) throw notFound('Rider');
-  const rows = await ctx.db.select().from(customers).where(eq(customers.riderId, riderId)).orderBy(asc(customers.routeSequence));
+  if (!(await ctx.db.Rider.exists({ _id: riderId }))) throw notFound('Rider');
+  const rows = await ctx.db.Customer.find({ riderId }).sort({ routeSequence: 1 }).lean();
   return {
     riderId,
-    stops: rows.map((c) => ({ customerId: c.id, customerName: c.name, address: c.address, area: c.area, sequence: c.routeSequence ?? 0 })),
+    stops: rows.map((c) => ({ customerId: c._id, customerName: c.name, address: c.address, area: c.area, sequence: c.routeSequence ?? 0 })),
   };
 }
 
@@ -103,22 +100,24 @@ export async function getRoute(ctx: Ctx, riderId: string): Promise<RiderRoute> {
 export async function assignRoute(ctx: Ctx, riderId: string, body: unknown, actor: Actor): Promise<RiderRoute> {
   const b = parse(z.object({ customerIds: z.array(z.string().min(1)) }), body);
   if (new Set(b.customerIds).size !== b.customerIds.length) throw badRequest('A customer appears twice in the route');
-  await ctx.db.transaction(async (tx) => {
-    const [r] = await tx.select().from(riders).where(eq(riders.id, riderId));
+  await withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const r = await tx.Rider.findById(riderId).lean();
     if (!r) throw notFound('Rider');
-    const before = await tx.select({ id: customers.id }).from(customers).where(eq(customers.riderId, riderId)).orderBy(asc(customers.routeSequence));
+    const before = await tx.Customer.find({ riderId }, { _id: 1 }).sort({ routeSequence: 1 }).lean();
     if (b.customerIds.length) {
-      const found = await tx.select({ id: customers.id }).from(customers).where(inArray(customers.id, b.customerIds));
-      const missing = b.customerIds.find((id) => !found.some((f) => f.id === id));
+      const found = await tx.Customer.find({ _id: { $in: b.customerIds } }, { _id: 1 }).lean();
+      const missing = b.customerIds.find((id) => !found.some((f) => f._id === id));
       if (missing) throw notFound(`Customer ${missing}`);
     }
-    for (const c of before) if (!b.customerIds.includes(c.id)) await tx.update(customers).set({ riderId: null, routeSequence: null }).where(eq(customers.id, c.id));
-    for (const [i, id] of b.customerIds.entries()) await tx.update(customers).set({ riderId, routeSequence: i + 1 }).where(eq(customers.id, id));
+    const dropped = before.map((c) => c._id).filter((id) => !b.customerIds.includes(id));
+    if (dropped.length) await tx.Customer.updateMany({ _id: { $in: dropped } }, { $set: { riderId: null, routeSequence: null } });
+    for (const [i, id] of b.customerIds.entries()) await tx.Customer.updateOne({ _id: id }, { $set: { riderId, routeSequence: i + 1 } });
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'route.assign',
       entity: { type: 'rider', id: riderId, label: r.name },
       summary: `Route set to ${b.customerIds.length} stops`,
-      changes: [{ field: 'customerIds', from: before.map((c) => c.id), to: b.customerIds }],
+      changes: [{ field: 'customerIds', from: before.map((c) => c._id), to: b.customerIds }],
     });
   });
   return getRoute(ctx, riderId);
@@ -135,7 +134,7 @@ export function shiftFor(rider: RiderRow, date: string, list: OrderRow[], now: D
   const finished = list.length > 0 && pending === 0 && !missed && actual.length > 0;
   const finishedAt = finished ? new Date(actual[actual.length - 1]) : null;
   return {
-    riderId: rider.id,
+    riderId: rider._id,
     riderName: rider.name,
     routeName: rider.routeName,
     date,
@@ -158,10 +157,10 @@ export async function shifts(ctx: Ctx, date?: string): Promise<RiderShift[]> {
   const now = ctx.clock.now();
   const d = date ?? istDate(now);
   const settings = await getSettings(ctx.db);
-  const [riderRows, list] = await Promise.all([ctx.db.select().from(riders).orderBy(asc(riders.createdAt)), ctx.db.select().from(orders).where(eq(orders.date, d))]);
+  const [riderRows, list] = await Promise.all([ctx.db.Rider.find().sort({ createdAt: 1 }).lean(), ctx.db.Order.find({ date: d }).lean()]);
   return riderRows
-    .filter((r) => r.isActive || list.some((o) => o.riderId === r.id))
-    .map((r) => shiftFor(r, d, list.filter((o) => o.riderId === r.id), now, settings));
+    .filter((r) => r.isActive || list.some((o) => o.riderId === r._id))
+    .map((r) => shiftFor(r, d, list.filter((o) => o.riderId === r._id), now, settings));
 }
 
 export async function leaderboard(ctx: Ctx, days = 30): Promise<RiderLeaderboardRow[]> {
@@ -171,10 +170,10 @@ export async function leaderboard(ctx: Ctx, days = 30): Promise<RiderLeaderboard
   const today = istDate(now);
   const from = addDays(today, -(n - 1));
   const settings = await getSettings(ctx.db);
-  const riderRows = await ctx.db.select().from(riders);
-  const list = await ctx.db.select().from(orders).where(and(gte(orders.date, from), lte(orders.date, today)));
+  const riderRows = await ctx.db.Rider.find().sort({ createdAt: 1 }).lean();
+  const list = await ctx.db.Order.find({ date: { $gte: from, $lte: today } }).lean();
   const rows = riderRows.map((r) => {
-    const mine = list.filter((o) => o.riderId === r.id);
+    const mine = list.filter((o) => o.riderId === r._id);
     const worked = dateRange(from, today)
       .map((d) => ({ d, list: mine.filter((o) => o.date === d) }))
       .filter((x) => x.list.length)
@@ -190,7 +189,7 @@ export async function leaderboard(ctx: Ctx, days = 30): Promise<RiderLeaderboard
     const stops = worked.reduce((s, w) => s + w.stops, 0);
     return {
       rank: 0,
-      riderId: r.id,
+      riderId: r._id,
       riderName: r.name,
       routeName: r.routeName,
       daysWorked: worked.length,
@@ -209,23 +208,23 @@ export async function leaderboard(ctx: Ctx, days = 30): Promise<RiderLeaderboard
 
 export async function listSyncEvents(ctx: Ctx, q: { date?: string; decision?: string }): Promise<RiderSyncEvent[]> {
   const date = q.date ?? istDate(ctx.clock.now());
-  const where = [gte(riderSyncEvents.receivedAt, istInstant(date, '00:00')), lt(riderSyncEvents.receivedAt, istInstant(addDays(date, 1), '00:00'))];
-  if (q.decision) where.push(eq(riderSyncEvents.decision, q.decision));
-  const rows = await ctx.db
-    .select({ e: riderSyncEvents, riderName: riders.name, customerName: customers.name })
-    .from(riderSyncEvents)
-    .leftJoin(riders, eq(riders.id, riderSyncEvents.riderId))
-    .leftJoin(orders, eq(orders.id, riderSyncEvents.orderId))
-    .leftJoin(customers, eq(customers.id, orders.customerId))
-    .where(and(...where))
-    .orderBy(desc(riderSyncEvents.receivedAt));
-  return rows.map(({ e, riderName, customerName }) => ({
-    id: e.id,
+  const filter: Record<string, unknown> = { receivedAt: { $gte: istInstant(date, '00:00'), $lt: istInstant(addDays(date, 1), '00:00') } };
+  if (q.decision) filter.decision = q.decision;
+  const rows = await ctx.db.RiderSyncEvent.find(filter).sort({ receivedAt: -1, _id: 1 }).lean();
+  const riderRows = await ctx.db.Rider.find({}, { name: 1 }).lean();
+  const ords = await ctx.db.Order.find({ _id: { $in: [...new Set(rows.map((e) => e.orderId))] } }, { customerId: 1 }).lean();
+  const custs = await ctx.db.Customer.find({ _id: { $in: [...new Set(ords.map((o) => o.customerId))] } }, { name: 1 }).lean();
+  const customerOf = (orderId: string) => {
+    const o = ords.find((x) => x._id === orderId);
+    return custs.find((c) => c._id === o?.customerId)?.name ?? '';
+  };
+  return rows.map((e) => ({
+    id: e._id,
     actionId: e.actionId,
     riderId: e.riderId,
-    riderName: riderName ?? '',
+    riderName: riderRows.find((r) => r._id === e.riderId)?.name ?? '',
     orderId: e.orderId,
-    customerName: customerName ?? '',
+    customerName: customerOf(e.orderId),
     action: e.action as RiderSyncEvent['action'],
     deviceTime: toIstIso(e.deviceTime),
     receivedAt: toIstIso(e.receivedAt),

@@ -1,23 +1,35 @@
 /**
- * `npm run db:seed`: wipe the database and load demo data (dummy data only).
- * Uses PGlite at PGLITE_DIR, or Postgres when DATABASE_URL is set.
+ * `npm run db:seed` loads the demo data into an empty database.
+ * `npm run db:seed -- --reset` wipes every MilkoFresh collection first, then reseeds.
  */
-import { sql } from 'drizzle-orm';
 import { loadConfig } from '../config.js';
-import { openDb } from './client.js';
+import { connectMongo } from './mongo.js';
 import { seedDemo } from './seed-data.js';
 
+const reset = process.argv.includes('--reset');
 const config = loadConfig();
-const handle = await openDb({ databaseUrl: config.databaseUrl, pgliteDir: config.pgliteDir });
+if (!config.mongodbUri) {
+  console.error('MONGODB_URI is not set. Add it to .env (see .env.example).');
+  process.exit(1);
+}
+if (!config.demoMode) {
+  console.error('Refusing to seed demo data: DEMO_MODE is off (it is off by default in production). Set DEMO_MODE=true for a demo deployment.');
+  process.exit(1);
+}
+const mongo = await connectMongo(config.mongodbUri);
 const started = Date.now();
 try {
-  const res = (await handle.db.execute(
-    sql`select tablename from pg_tables where schemaname = 'public' and tablename not like '__drizzle%'`,
-  )) as unknown as { rows: { tablename: string }[] };
-  const names = res.rows.map((r) => `"${r.tablename}"`);
-  if (names.length) await handle.db.execute(sql.raw(`truncate table ${names.join(', ')} cascade`));
-  await seedDemo(handle.db, config, new Date(), (m) => console.log(m));
-  console.log(`Done in ${((Date.now() - started) / 1000).toFixed(1)} s. Admin login: admin@milkofresh.test / admin123`);
+  if (reset) {
+    for (const m of Object.values(mongo.models) as unknown as { deleteMany: (f: object) => Promise<unknown> }[]) await m.deleteMany({});
+    console.log(`Wiped database "${mongo.dbName}".`);
+  } else if ((await mongo.models.Product.estimatedDocumentCount()) > 0) {
+    console.log(`Database "${mongo.dbName}" already has data. Use \`npm run db:seed -- --reset\` to wipe and reseed.`);
+    process.exitCode = 0;
+  }
+  if (reset || (await mongo.models.Product.estimatedDocumentCount()) === 0) {
+    await seedDemo(mongo, config, new Date(), (m) => console.log(m));
+    console.log(`Done in ${((Date.now() - started) / 1000).toFixed(1)} s. Admin login: admin@milkofresh.test / admin123`);
+  }
 } finally {
-  await handle.close();
+  await mongo.close();
 }

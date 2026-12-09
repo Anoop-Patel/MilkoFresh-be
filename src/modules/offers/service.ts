@@ -1,7 +1,6 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client.js';
-import { offerRedemptions, offers } from '../../db/schema.js';
+import type { Models, OfferDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { badRequest, notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -11,9 +10,9 @@ import { diff, writeAudit } from '../audit/service.js';
 import { assertEligible } from '../subscriptions/service.js';
 import type { Offer, OfferStats } from '../../types/api.js';
 
-type Row = typeof offers.$inferSelect;
+type Row = OfferDoc;
 export const toOffer = (o: Row): Offer => ({
-  id: o.id,
+  id: o._id,
   code: o.code,
   title: o.title,
   description: o.description,
@@ -57,36 +56,36 @@ function validateOffer(b: Partial<OfferInput>) {
 }
 
 export async function listOffers(ctx: Ctx): Promise<Offer[]> {
-  return (await ctx.db.select().from(offers).orderBy(asc(offers.createdAt))).map(toOffer);
+  return (await ctx.db.Offer.find().sort({ createdAt: 1 }).lean()).map(toOffer);
 }
 
 export async function createOffer(ctx: Ctx, body: unknown, actor: Actor): Promise<Offer> {
   const b = parse(inputSchema, body);
   validateOffer(b);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     const code = b.code.toUpperCase();
-    const [dupe] = await tx.select({ id: offers.id }).from(offers).where(eq(offers.code, code));
-    if (dupe) throw badRequest('Offer code already exists');
+    if (await tx.Offer.exists({ code })) throw badRequest('Offer code already exists');
     const now = ctx.clock.now();
-    const [row] = await tx.insert(offers).values({ id: newId(), ...b, code, createdAt: now }).returning();
-    await writeAudit(tx, now, actor, { action: 'offer.create', entity: { type: 'offer', id: row.id, label: row.code }, summary: `Created offer ${row.code}` });
+    const row = (await tx.Offer.create({ _id: newId(), minRecharge: null, trialDays: null, maxDiscount: null, ...b, code, createdAt: now })).toObject();
+    await writeAudit(tx, now, actor, { action: 'offer.create', entity: { type: 'offer', id: row._id, label: row.code }, summary: `Created offer ${row.code}` });
     return toOffer(row);
   });
 }
 
 export async function updateOffer(ctx: Ctx, id: string, body: unknown, actor: Actor): Promise<Offer> {
   const patch = parse(inputSchema.partial(), body ?? {});
-  return ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(offers).where(eq(offers.id, id));
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const cur = await tx.Offer.findById(id).lean();
     if (!cur) throw notFound('Offer');
     const before = toOffer(cur);
     validateOffer({ ...before, ...patch } as OfferInput);
     if (patch.code) {
       patch.code = patch.code.toUpperCase();
-      const [dupe] = await tx.select({ id: offers.id }).from(offers).where(eq(offers.code, patch.code));
-      if (dupe && dupe.id !== id) throw badRequest('Offer code already exists');
+      if (await tx.Offer.exists({ code: patch.code, _id: { $ne: id } })) throw badRequest('Offer code already exists');
     }
-    const [row] = Object.keys(patch).length ? await tx.update(offers).set(patch).where(eq(offers.id, id)).returning() : [cur];
+    const row = Object.keys(patch).length ? (await tx.Offer.findOneAndUpdate({ _id: id }, { $set: patch }, { returnDocument: 'after' }).lean())! : cur;
     const changes = diff(before as unknown as Record<string, unknown>, patch);
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'offer.update',
@@ -99,24 +98,18 @@ export async function updateOffer(ctx: Ctx, id: string, body: unknown, actor: Ac
 }
 
 export async function offerStats(ctx: Ctx): Promise<OfferStats[]> {
-  const rows = await ctx.db
-    .select({
-      offerId: offers.id,
-      customersUsed: sql<number>`count(distinct ${offerRedemptions.customerId})::int`,
-      totalRedemptions: sql<number>`count(${offerRedemptions.id})::int`,
-      totalDiscount: sql<number>`coalesce(sum(${offerRedemptions.discount}), 0)::int`,
-    })
-    .from(offers)
-    .leftJoin(offerRedemptions, eq(offerRedemptions.offerId, offers.id))
-    .groupBy(offers.id, offers.createdAt)
-    .orderBy(asc(offers.createdAt));
-  return rows;
+  const list = await ctx.db.Offer.find({}, { _id: 1 }).sort({ createdAt: 1 }).lean();
+  const red = await ctx.db.OfferRedemption.find({}, { offerId: 1, customerId: 1, discount: 1 }).lean();
+  return list.map((o) => {
+    const r = red.filter((x) => x.offerId === o._id);
+    return { offerId: o._id, customersUsed: new Set(r.map((x) => x.customerId)).size, totalRedemptions: r.length, totalDiscount: r.reduce((s, x) => s + x.discount, 0) };
+  });
 }
 
 /** Offers a customer can see in the app today */
 export async function activeOffers(ctx: Ctx): Promise<Offer[]> {
   const today = istDate(ctx.clock.now());
-  const rows = await ctx.db.select().from(offers).where(eq(offers.isActive, true));
+  const rows = await ctx.db.Offer.find({ isActive: true }).sort({ createdAt: 1 }).lean();
   return rows.filter((o) => o.startDate <= today && o.endDate >= today).map(toOffer);
 }
 
@@ -124,9 +117,9 @@ export async function activeOffers(ctx: Ctx): Promise<Offer[]> {
  * Server-side recharge offer maths. recharge_bonus: flat bonus at or above minRecharge.
  * percent_off_recharge: value% of the recharge as extra credit, capped at maxDiscount.
  */
-export async function rechargeBonus(tx: Db, now: Date, customerId: string, code: string, amount: number) {
+export async function rechargeBonus(tx: Models, now: Date, customerId: string, code: string, amount: number) {
   const today = istDate(now);
-  const [o] = await tx.select().from(offers).where(eq(offers.code, code.trim().toUpperCase()));
+  const o = await tx.Offer.findOne({ code: code.trim().toUpperCase() }).lean();
   if (!o || !o.isActive || today < o.startDate || today > o.endDate) throw badRequest('Offer is not active', 'invalid_offer');
   if (o.type !== 'recharge_bonus' && o.type !== 'percent_off_recharge') throw badRequest('This offer does not apply to recharges', 'invalid_offer');
   if (o.minRecharge && amount < o.minRecharge) throw badRequest(`Recharge at least ₹${o.minRecharge / 100} to use ${o.code}`, 'offer_min_recharge');
@@ -136,10 +129,6 @@ export async function rechargeBonus(tx: Db, now: Date, customerId: string, code:
   return { offer: o, bonus };
 }
 
-export async function redemptionsFor(db: Db, offerId: string, customerId: string) {
-  const [{ n }] = await db
-    .select({ n: sql<number>`count(*)::int` })
-    .from(offerRedemptions)
-    .where(and(eq(offerRedemptions.offerId, offerId), eq(offerRedemptions.customerId, customerId)));
-  return n;
+export async function redemptionsFor(db: Models, offerId: string, customerId: string) {
+  return db.OfferRedemption.countDocuments({ offerId, customerId });
 }

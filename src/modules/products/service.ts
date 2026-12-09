@@ -1,6 +1,6 @@
-import { asc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { products } from '../../db/schema.js';
+import type { ProductDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -9,9 +9,9 @@ import { parse } from '../../lib/validate.js';
 import { diff, writeAudit } from '../audit/service.js';
 import type { Product } from '../../types/api.js';
 
-type Row = typeof products.$inferSelect;
+type Row = ProductDoc;
 export const toProduct = (p: Row): Product => ({
-  id: p.id,
+  id: p._id,
   name: p.name,
   category: p.category as Product['category'],
   unit: p.unit,
@@ -31,22 +31,19 @@ const inputSchema = z.object({
 });
 
 export async function listProducts(ctx: Ctx, onlyActive = false): Promise<Product[]> {
-  const rows = await ctx.db
-    .select()
-    .from(products)
-    .where(onlyActive ? eq(products.isActive, true) : undefined)
-    .orderBy(asc(products.createdAt), asc(products.name), asc(products.unit));
+  const rows = await ctx.db.Product.find(onlyActive ? { isActive: true } : {}).sort({ createdAt: 1, name: 1, unit: 1 }).lean();
   return rows.map(toProduct);
 }
 
 export async function createProduct(ctx: Ctx, body: unknown, actor: Actor): Promise<Product> {
   const b = parse(inputSchema, body);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     const now = ctx.clock.now();
-    const [row] = await tx.insert(products).values({ id: newId(), ...b, createdAt: now }).returning();
+    const row = (await tx.Product.create({ _id: newId(), ...b, createdAt: now })).toObject();
     await writeAudit(tx, now, actor, {
       action: 'product.create',
-      entity: { type: 'product', id: row.id, label: `${row.name} ${row.unit}` },
+      entity: { type: 'product', id: row._id, label: `${row.name} ${row.unit}` },
       summary: `Added ${row.name} ${row.unit} at ₹${(row.price / 100).toFixed(2)}`,
     });
     return toProduct(row);
@@ -55,10 +52,11 @@ export async function createProduct(ctx: Ctx, body: unknown, actor: Actor): Prom
 
 export async function updateProduct(ctx: Ctx, id: string, body: unknown, actor: Actor): Promise<Product> {
   const patch = parse(inputSchema.partial(), body ?? {});
-  return ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(products).where(eq(products.id, id));
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const cur = await tx.Product.findById(id).lean();
     if (!cur) throw notFound('Product');
-    const [row] = Object.keys(patch).length ? await tx.update(products).set(patch).where(eq(products.id, id)).returning() : [cur];
+    const row = Object.keys(patch).length ? (await tx.Product.findOneAndUpdate({ _id: id }, { $set: patch }, { returnDocument: 'after' }).lean())! : cur;
     const changes = diff(cur as unknown as Record<string, unknown>, patch);
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'product.update',

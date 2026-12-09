@@ -6,6 +6,7 @@ import { parse } from '../../lib/validate.js';
 import { diff, writeAudit } from '../audit/service.js';
 import { ensureLocks } from '../orders/locks.js';
 import { getSettings, saveSettings } from './store.js';
+import { withTx } from '../../db/mongo.js';
 import type { Settings } from '../../types/api.js';
 
 const hhmm = (field: string) => z.string().regex(HHMM, `${field} must be HH:mm`);
@@ -42,7 +43,8 @@ export async function updateSettings(ctx: Ctx, body: unknown, actor: Actor): Pro
   // Lock any date whose cutoff already passed under the old settings, so moving the cutoff
   // later can never unlock a sheet that is already being packed.
   await ensureLocks(ctx);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     const current = await getSettings(tx);
     const next: Settings = { ...current, ...patch, timezone: 'Asia/Kolkata' };
     next.festivals = [...next.festivals].sort((a, b) => a.date.localeCompare(b.date));

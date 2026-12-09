@@ -8,7 +8,6 @@
  * the API runs.
  */
 import bcrypt from 'bcryptjs';
-import { and, eq, sql } from 'drizzle-orm';
 import type { Config } from '../config.js';
 import type { Actor, Ctx } from '../context.js';
 import { FakeClock } from '../lib/clock.js';
@@ -22,8 +21,8 @@ import { creditPayment } from '../modules/payments/service.js';
 import type { RazorpayGateway } from '../modules/payments/razorpay.js';
 import { processAction } from '../modules/riders/sync.js';
 import { saveGrowthSettings, saveSettings, DEFAULT_SETTINGS } from '../modules/settings/store.js';
-import type { Db } from './client.js';
-import * as t from './schema.js';
+import type { FrequencyJson, OfferDoc } from './models.js';
+import type { Mongo } from './mongo.js';
 
 export const SEED_ADMIN = { email: 'admin@milkofresh.test', password: 'admin123', name: 'Ops Admin' };
 
@@ -43,17 +42,23 @@ const offlineGateway: RazorpayGateway = {
   fetchPayment: async () => null,
 };
 
-export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: string) => void = () => {}) {
+/** Insert plain objects that use `id`, stored as `_id` */
+async function ins(model: { insertMany: (docs: object[]) => Promise<unknown> }, rows: ({ id?: string | null } & Record<string, unknown>)[]) {
+  await model.insertMany(rows.map(({ id, ...r }) => ({ _id: id, ...r })));
+}
+
+export async function seedDemo(mongo: Mongo, config: Config, realNow: Date, log: (m: string) => void = () => {}) {
+  const db = mongo.models;
   const rand = prng(42);
   const pick = <T,>(arr: T[]) => arr[Math.floor(rand() * arr.length)];
   const clock = new FakeClock(realNow);
-  const ctx: Ctx = { db, clock, config, razorpay: offlineGateway, random: rand };
+  const ctx: Ctx = { db, mongo, clock, config, razorpay: offlineGateway, random: rand };
   const today = istDate(realNow);
   const at = (date: string, hhmm: string) => istInstant(date, hhmm);
   const start = addDays(today, -60);
 
   // ---------- Admin, settings, growth ----------
-  await db.insert(t.admins).values({ id: newId(), name: SEED_ADMIN.name, email: SEED_ADMIN.email, passwordHash: await bcrypt.hash(SEED_ADMIN.password, 10), createdAt: at(addDays(today, -90), '09:00') });
+  await ins(db.Admin, [{ id: newId(), name: SEED_ADMIN.name, email: SEED_ADMIN.email, passwordHash: await bcrypt.hash(SEED_ADMIN.password, 10), createdAt: at(addDays(today, -90), '09:00') }]);
   await saveSettings(
     db,
     {
@@ -109,7 +114,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
     returnableBottle,
     createdAt: at(addDays(today, -90), `10:${String(i).padStart(2, '0')}`),
   }));
-  await db.insert(t.products).values(prods);
+  await ins(db.Product, prods);
   const [milk1L, milkHalf, buffalo, curd, paneer, , butter] = prods;
 
   // ---------- Riders ----------
@@ -117,7 +122,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
     { id: newId(), name: 'Ravi Kumar', phone: '9000000201', routeName: 'Worli Sea Face', isActive: true, createdAt: at(addDays(today, -90), '09:00') },
     { id: newId(), name: 'Suresh Gowda', phone: '9000000202', routeName: 'Prabhadevi – Lower Parel', isActive: true, createdAt: at(addDays(today, -90), '09:05') },
   ];
-  await db.insert(t.riders).values(riderRows);
+  await ins(db.Rider, riderRows);
   const skewOf = [90, -45]; // phone clocks: rider 1 runs 90 s fast, rider 2 45 s slow
 
   // ---------- Customers ----------
@@ -150,7 +155,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
   });
   // Referral pairs share a different building; one blocked pair shares the address
   custs[13].address = custs[12].address; // same address -> blocked referral
-  await db.insert(t.customers).values(custs.map(({ startOffset: _s, ...c }) => c));
+  await ins(db.Customer, custs.map(({ startOffset: _s, ...c }) => c));
   await createReferral(db, custs[4].createdAt, custs[4].id, custs[0].referralCode);
   await createReferral(db, custs[9].createdAt, custs[9].id, custs[1].referralCode);
   await createReferral(db, custs[13].createdAt, custs[13].id, custs[12].referralCode);
@@ -162,19 +167,19 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
     { id: newId(), code: 'RECHARGE2K', title: '₹100 bonus on ₹2,000', description: 'Recharge ₹2,000 or more and get ₹100 extra in your wallet.', type: 'recharge_bonus', value: 10000, minRecharge: 200000, eligibility: 'all_customers', startDate: addDays(today, -45), endDate: addDays(today, 30), usageLimitPerCustomer: 3, isActive: true, createdAt: at(addDays(today, -45), '10:00') },
     { id: newId(), code: 'MONTH10', title: '10% off a 1 month plan', description: '10% extra wallet credit when you prepay ₹1,800 or more, up to ₹200.', type: 'percent_off_recharge', value: 10, minRecharge: 180000, maxDiscount: 20000, eligibility: 'all_customers', startDate: addDays(today, 7), endDate: addDays(today, 37), usageLimitPerCustomer: 1, isActive: true, createdAt: at(addDays(today, -2), '10:00') },
   ];
-  await db.insert(t.offers).values(offerRows);
+  await ins(db.Offer, offerRows);
 
   // ---------- Milestones ----------
-  await db.insert(t.milestones).values([
+  await ins(db.Milestone, [
     { id: newId(), streakDays: 7, badge: 'Week Warrior', rewardKind: 'wallet_credit', rewardAmount: 2000, isActive: true },
     { id: newId(), streakDays: 30, badge: 'Monthly Regular', rewardKind: 'free_addon', rewardAmount: 0, rewardProductId: curd.id, rewardQty: 1, isActive: true },
     { id: newId(), streakDays: 100, badge: 'Century Club', rewardKind: 'wallet_credit', rewardAmount: 20000, isActive: true },
   ]);
 
   // ---------- Subscriptions ----------
-  const freqs: t.FrequencyJson[] = [{ type: 'daily' }, { type: 'daily' }, { type: 'daily' }, { type: 'alternate' }, { type: 'weekdays', days: [1, 3, 5] }];
-  const subs: (typeof t.subscriptions.$inferInsert)[] = [];
-  const trialRedemptions: (typeof t.offerRedemptions.$inferInsert)[] = [];
+  const freqs: FrequencyJson[] = [{ type: 'daily' }, { type: 'daily' }, { type: 'daily' }, { type: 'alternate' }, { type: 'weekdays', days: [1, 3, 5] }];
+  const subs: { id: string; customerId: string; productId: string; quantity: number; frequency: FrequencyJson; startDate: string; status: string; trialOfferId?: string | null; trialPrice?: number | null; trialUntil?: string | null; createdAt: Date }[] = [];
+  const trialRedemptions: { id: string; offerId: string; customerId: string; discount: number; subscriptionId: string; createdAt: Date }[] = [];
   custs.slice(0, 18).forEach((c, i) => {
     const product = [milk1L, milkHalf, buffalo][i % 3];
     const startDate = addDays(today, c.startOffset);
@@ -198,32 +203,32 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
     if (i % 3 === 0)
       subs.push({ id: newId(), customerId: c.id, productId: curd.id, quantity: 1, frequency: { type: 'daily' }, startDate: addDays(startDate, 10), status: 'active', createdAt: c.createdAt });
   });
-  await db.insert(t.subscriptions).values(subs);
-  if (trialRedemptions.length) await db.insert(t.offerRedemptions).values(trialRedemptions);
+  await ins(db.Subscription, subs);
+  if (trialRedemptions.length) await ins(db.OfferRedemption, trialRedemptions);
   // Vacation pause in the past for one customer
   const pastPause = subs.find((s) => s.customerId === custs[9].id)!;
-  await db.update(t.subscriptions).set({ pauseFrom: addDays(today, -25), pauseTo: addDays(today, -21) }).where(eq(t.subscriptions.id, pastPause.id));
+  await db.Subscription.updateOne({ _id: pastPause.id }, { $set: { pauseFrom: addDays(today, -25), pauseTo: addDays(today, -21) } });
 
   // ---------- Replay 60 days ----------
   const admin: Actor = { type: 'admin', id: 'seed', name: SEED_ADMIN.name };
   const lowBalance = new Set([custs[2].id, custs[11].id]);
   let payNo = 0;
-  const balanceOf = async (id: string) => (await db.select({ b: t.customers.walletBalance }).from(t.customers).where(eq(t.customers.id, id)))[0].b;
+  const balanceOf = async (id: string) => (await db.Customer.findById(id, { walletBalance: 1 }).lean())!.walletBalance;
   const recharge = async (customerId: string, when: Date, amount: number) => {
     payNo++;
     const failed = rand() < 0.08;
     const r = rand();
     const method = r < 0.7 ? 'upi' : r < 0.95 ? 'card' : 'netbanking';
-    let bonus: { offer: typeof t.offers.$inferSelect; bonus: number } | null = null;
+    let bonus: { offer: OfferDoc; bonus: number } | null = null;
     if (amount >= 200000) {
       try {
-        bonus = await db.transaction((tx) => rechargeBonus(tx, when, customerId, 'RECHARGE2K', amount));
+        bonus = await rechargeBonus(db, when, customerId, 'RECHARGE2K', amount);
       } catch {
         bonus = null;
       }
     }
     const orderId = `order_TEST${String(payNo).padStart(6, '0')}`;
-    await db.insert(t.payments).values({ id: newId(), razorpayOrderId: orderId, customerId, amount, bonus: bonus?.bonus ?? 0, offerId: bonus?.offer.id ?? null, offerCode: bonus?.offer.code ?? null, method, status: failed ? 'failed' : 'pending', createdAt: when });
+    await ins(db.Payment, [{ id: newId(), razorpayOrderId: orderId, customerId, amount, bonus: bonus?.bonus ?? 0, offerId: bonus?.offer._id ?? null, offerCode: bonus?.offer.code ?? null, method, status: failed ? 'failed' : 'pending', createdAt: when }]);
     if (failed) return;
     clock.set(new Date(when.getTime() + 60_000));
     await creditPayment(ctx, orderId, `pay_TEST${String(payNo).padStart(6, '0')}`, rand() < 0.85 ? 'signature' : 'webhook', method);
@@ -243,17 +248,18 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
       if (c.startOffset > k) continue;
       const r = rand();
       if (r < 0.04)
-        await db.insert(t.addOns).values({ id: newId(), customerId: c.id, productId: pick([curd, paneer, butter, milkHalf]).id, qty: 1, date, source: 'customer', createdAt: at(eve, `${17 + Math.floor(rand() * 3)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`) });
+        await ins(db.AddOn, [{ id: newId(), customerId: c.id, productId: pick([curd, paneer, butter, milkHalf]).id, qty: 1, date, source: 'customer', createdAt: at(eve, `${17 + Math.floor(rand() * 3)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`) }]);
       else if (r < 0.06) {
         const s = subs.find((x) => x.customerId === c.id)!;
-        await db.insert(t.skips).values({ id: newId(), subscriptionId: s.id!, date, createdBy: 'customer', createdAt: at(eve, `${17 + Math.floor(rand() * 3)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`) }).onConflictDoNothing();
+        if (!(await db.Skip.exists({ subscriptionId: s.id, date })))
+          await ins(db.Skip, [{ id: newId(), subscriptionId: s.id, date, createdBy: 'customer', createdAt: at(eve, `${17 + Math.floor(rand() * 3)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`) }]);
       }
     }
     clock.set(at(eve, '20:00'));
     await ensureLocks(ctx);
 
     // Morning: riders mark stops in route order
-    const todays = await db.select().from(t.orders).where(eq(t.orders.date, date));
+    const todays = await db.Order.find({ date }).lean();
     for (const o of todays.sort((a, b) => a.routeSequence - b.routeSequence)) {
       const ri = riderRows.findIndex((r) => r.id === o.riderId);
       const eta = new Date(at(date, '05:00').getTime() + o.routeSequence * 9 * 60_000 + Math.floor(rand() * 4) * 60_000);
@@ -267,7 +273,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
       const c = custs.find((x) => x.id === o.customerId)!;
       const action = {
         actionId: newId(),
-        orderId: o.id,
+        orderId: o._id,
         action: notDelivered ? 'not_delivered' : 'delivered',
         ...(notDelivered ? { reason: pick(['customer_unavailable', 'gate_locked', 'address_not_found']) } : {}),
         ...(notDelivered ? {} : { bottlesCollected: Math.max(0, o.bottlesDue - (rand() < 0.15 ? 1 : 0)) }),
@@ -291,9 +297,10 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
   clock.set(realNow);
   const tomorrow = addDays(today, 1);
   const vac = subs.find((s) => s.customerId === custs[6].id)!;
-  await db.update(t.subscriptions).set({ pauseFrom: tomorrow, pauseTo: addDays(today, 4) }).where(eq(t.subscriptions.id, vac.id));
-  await db.insert(t.skips).values({ id: newId(), subscriptionId: subs.find((s) => s.customerId === custs[3].id)!.id!, date: tomorrow, createdBy: 'customer', createdAt: realNow }).onConflictDoNothing();
-  await db.insert(t.addOns).values([
+  await db.Subscription.updateOne({ _id: vac.id }, { $set: { pauseFrom: tomorrow, pauseTo: addDays(today, 4) } });
+  const skipSub = subs.find((s) => s.customerId === custs[3].id)!.id;
+  if (!(await db.Skip.exists({ subscriptionId: skipSub, date: tomorrow }))) await ins(db.Skip, [{ id: newId(), subscriptionId: skipSub, date: tomorrow, createdBy: 'customer', createdAt: realNow }]);
+  await ins(db.AddOn, [
     { id: newId(), customerId: custs[0].id, productId: curd.id, qty: 1, date: tomorrow, source: 'customer', createdAt: realNow },
     { id: newId(), customerId: custs[11].id, productId: paneer.id, qty: 1, date: tomorrow, source: 'customer', createdAt: realNow },
     { id: newId(), customerId: custs[14].id, productId: butter.id, qty: 2, date: tomorrow, source: 'customer', createdAt: realNow },
@@ -305,7 +312,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
 
   // ---------- Complaints ----------
   const orderOf = async (cIdx: number, k: number) =>
-    (await db.select().from(t.orders).where(and(eq(t.orders.customerId, custs[cIdx].id), eq(t.orders.date, addDays(today, k)))))[0];
+    db.Order.findOne({ customerId: custs[cIdx].id, date: addDays(today, k) }).lean();
   const complaintSpec: [number, number, string, string, string | null][] = [
     [2, -1, 'spoilt', 'Milk smelled sour when boiled.', 'https://placehold.co/400x300?text=Spoilt+milk'],
     [10, -1, 'leaked', 'Packet was leaking, half the milk lost.', 'https://placehold.co/400x300?text=Leaked+packet'],
@@ -317,7 +324,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
     const o = (await orderOf(ci, k)) ?? (await orderOf(ci, k - 1)) ?? (await orderOf(ci, k - 2));
     if (!o) continue;
     const id = newId();
-    await db.insert(t.complaints).values({ id, customerId: o.customerId, orderId: o.id, deliveryDate: o.date, type, description, photoUrl, createdAt: at(addDays(o.date, 0), '08:10') });
+    await ins(db.Complaint, [{ id, customerId: o.customerId, orderId: o._id, deliveryDate: o.date, type, description, photoUrl, createdAt: at(addDays(o.date, 0), '08:10') }]);
     created.push(id);
   }
   if (created[3]) {
@@ -326,7 +333,7 @@ export async function seedDemo(db: Db, config: Config, realNow: Date, log: (m: s
   }
   clock.set(realNow);
 
-  const [{ n: orderCount }] = await db.select({ n: sql<number>`count(*)::int` }).from(t.orders);
-  const [{ n: evCount }] = await db.select({ n: sql<number>`count(*)::int` }).from(t.riderSyncEvents);
+  const orderCount = await db.Order.countDocuments();
+  const evCount = await db.RiderSyncEvent.countDocuments();
   log(`Seeded ${prods.length} products, ${riderRows.length} riders, ${custs.length} customers, ${subs.length} subscriptions, ${orderCount} orders, ${payNo} payments, ${evCount} rider sync events`);
 }

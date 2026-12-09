@@ -5,10 +5,9 @@
  * (default 20:00 IST) that is tomorrow; after it, the day after tomorrow. Locked dates already have
  * their orders generated, so a change written now can never leak into a packed order.
  */
-import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client.js';
-import { addOns, customers, offerRedemptions, offers, orders, products, skips, subscriptions, type FrequencyJson } from '../../db/schema.js';
+import type { FrequencyJson, Models, OfferDoc, SubscriptionDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { AppError, badRequest, conflict, notFound } from '../../lib/errors.js';
 import { claimKey, completeKey, releaseKey } from '../../lib/idempotency.js';
@@ -39,7 +38,7 @@ export function toSubscription(s: SubRow, p: { name: string; unit: string }, tod
   const pauseActive = !!s.pauseFrom && !!s.pauseTo && s.pauseTo >= today;
   const status: SubscriptionStatus = s.status === 'cancelled' ? 'cancelled' : pauseActive ? 'paused' : 'active';
   return {
-    id: s.id,
+    id: s._id,
     customerId: s.customerId,
     productId: s.productId,
     productName: p.name,
@@ -52,21 +51,23 @@ export function toSubscription(s: SubRow, p: { name: string; unit: string }, tod
   };
 }
 
-async function loadSub(tx: Db, customerId: string, subId: string) {
-  const [row] = await tx
-    .select({ s: subscriptions, p: products })
-    .from(subscriptions)
-    .innerJoin(products, eq(products.id, subscriptions.productId))
-    .where(and(eq(subscriptions.id, subId), eq(subscriptions.customerId, customerId)));
-  if (!row) throw notFound('Subscription');
-  return row;
+async function loadSub(db: Models, customerId: string, subId: string) {
+  const s = await db.Subscription.findOne({ _id: subId, customerId }).lean();
+  if (!s) throw notFound('Subscription');
+  const p = await db.Product.findById(s.productId).lean();
+  if (!p) throw notFound('Product');
+  return { s, p };
+}
+
+async function setSub(db: Models, id: string, set: Partial<SubscriptionDoc>) {
+  return (await db.Subscription.findOneAndUpdate({ _id: id }, { $set: set }, { returnDocument: 'after' }).lean())!;
 }
 
 /**
  * Re-check inside the write transaction that the date's cutoff has not passed meanwhile,
  * so a change racing the cutoff can never slip into a date that is being locked.
  */
-async function assertStillOpen(ctx: Ctx, tx: Db, date: string) {
+async function assertStillOpen(ctx: Ctx, tx: Models, date: string) {
   const s = await getSettings(tx);
   if (ctx.clock.now() >= cutoffInstant(date, s.orderCutoffTime))
     throw conflict(`The cutoff for ${date} just passed, please try again`, 'after_cutoff');
@@ -78,12 +79,9 @@ function tooLate(date: string, open: string) {
 
 export async function listSubscriptions(ctx: Ctx, customerId: string): Promise<Subscription[]> {
   const today = istDate(ctx.clock.now());
-  const rows = await ctx.db
-    .select({ s: subscriptions, p: products })
-    .from(subscriptions)
-    .innerJoin(products, eq(products.id, subscriptions.productId))
-    .where(eq(subscriptions.customerId, customerId));
-  return rows.map((r) => toSubscription(r.s, r.p, today));
+  const rows = await ctx.db.Subscription.find({ customerId }).sort({ createdAt: 1 }).lean();
+  const prods = new Map((await ctx.db.Product.find().lean()).map((p) => [p._id, p]));
+  return rows.map((r) => toSubscription(r, prods.get(r.productId) ?? { name: '', unit: '' }, today));
 }
 
 // ---------- create / update / cancel (consumer) ----------
@@ -101,19 +99,19 @@ export async function createSubscription(ctx: Ctx, customerId: string, body: unk
   const open = await firstOpenDate(ctx);
   const startDate = !b.startDate || b.startDate < open.date ? open.date : b.startDate;
   const now = ctx.clock.now();
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, startDate);
-    const [p] = await tx.select().from(products).where(eq(products.id, b.productId));
+    const p = await tx.Product.findById(b.productId).lean();
     if (!p || !p.isActive) throw badRequest('Product is not available');
     const id = newId();
     let trial: { offerId: string; price: number; until: string } | null = null;
     if (b.offerCode) trial = await applyTrialOffer(tx, now, customerId, b.offerCode, id, p.price, b.quantity, b.frequency, startDate);
-    const [row] = await tx
-      .insert(subscriptions)
-      .values({
-        id,
+    const row = (
+      await tx.Subscription.create({
+        _id: id,
         customerId,
-        productId: p.id,
+        productId: p._id,
         quantity: b.quantity,
         frequency: b.frequency,
         startDate,
@@ -123,14 +121,14 @@ export async function createSubscription(ctx: Ctx, customerId: string, body: unk
         trialUntil: trial?.until ?? null,
         createdAt: now,
       })
-      .returning();
+    ).toObject();
     return { subscription: toSubscription(row, p, istDate(now)), effectiveDate: startDate, afterCutoff: open.afterCutoff };
   });
 }
 
 /** Trial pricing offer (e.g. TRY3): validated and priced on the server */
 async function applyTrialOffer(
-  tx: Db,
+  tx: Models,
   now: Date,
   customerId: string,
   code: string,
@@ -141,35 +139,29 @@ async function applyTrialOffer(
   startDate: string,
 ) {
   const today = istDate(now);
-  const [o] = await tx.select().from(offers).where(eq(offers.code, code.toUpperCase()));
+  const o = await tx.Offer.findOne({ code: code.toUpperCase() }).lean();
   if (!o || !o.isActive || today < o.startDate || today > o.endDate) throw badRequest('Offer is not active', 'invalid_offer');
   if (o.type !== 'trial_price' || !o.trialDays) throw badRequest('This offer is not a trial offer', 'invalid_offer');
   await assertEligible(tx, o, customerId);
   const until = addDays(startDate, o.trialDays - 1);
   const dueDays = dateRange(startDate, until).filter((d) => frequencyMatches({ frequency, startDate }, d)).length;
-  await tx.insert(offerRedemptions).values({
-    id: newId(),
-    offerId: o.id,
+  await tx.OfferRedemption.create({
+    _id: newId(),
+    offerId: o._id,
     customerId,
     discount: Math.max(0, price - o.value) * quantity * dueDays,
     subscriptionId,
     createdAt: now,
   });
-  return { offerId: o.id, price: o.value, until };
+  return { offerId: o._id, price: o.value, until };
 }
 
 /** Eligibility and per-customer usage limit, shared with recharge offers */
-export async function assertEligible(tx: Db, o: typeof offers.$inferSelect, customerId: string) {
-  const [{ used }] = await tx
-    .select({ used: sql<number>`count(*)::int` })
-    .from(offerRedemptions)
-    .where(and(eq(offerRedemptions.offerId, o.id), eq(offerRedemptions.customerId, customerId)));
+export async function assertEligible(tx: Models, o: OfferDoc, customerId: string) {
+  const used = await tx.OfferRedemption.countDocuments({ offerId: o._id, customerId });
   if (used >= o.usageLimitPerCustomer) throw badRequest('You have already used this offer', 'offer_limit_reached');
   if (o.eligibility === 'all_customers') return;
-  const [{ delivered }] = await tx
-    .select({ delivered: sql<number>`count(*)::int` })
-    .from(orders)
-    .where(and(eq(orders.customerId, customerId), eq(orders.status, 'delivered')));
+  const delivered = await tx.Order.countDocuments({ customerId, status: 'delivered' });
   const isNew = delivered === 0;
   if (o.eligibility === 'new_customers' && !isNew) throw badRequest('This offer is for new customers only', 'offer_not_eligible');
   if (o.eligibility === 'existing_customers' && isNew) throw badRequest('This offer is for existing customers only', 'offer_not_eligible');
@@ -180,29 +172,23 @@ const updateSchema = z.object({ quantity: qty.optional(), frequency: frequencySc
 export async function updateSubscription(ctx: Ctx, customerId: string, subId: string, body: unknown) {
   const b = parse(updateSchema, body);
   const open = await firstOpenDate(ctx);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, open.date);
     const { s, p } = await loadSub(tx, customerId, subId);
     if (s.status === 'cancelled') throw conflict('Subscription is cancelled');
-    const [row] = await tx
-      .update(subscriptions)
-      .set({ ...(b.quantity ? { quantity: b.quantity } : {}), ...(b.frequency ? { frequency: b.frequency } : {}) })
-      .where(eq(subscriptions.id, s.id))
-      .returning();
+    const row = await setSub(tx, s._id, { ...(b.quantity ? { quantity: b.quantity } : {}), ...(b.frequency ? { frequency: b.frequency } : {}) });
     return { subscription: toSubscription(row, p, istDate(ctx.clock.now())), effectiveDate: open.date, afterCutoff: open.afterCutoff };
   });
 }
 
 export async function cancelSubscription(ctx: Ctx, customerId: string, subId: string) {
   const open = await firstOpenDate(ctx);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, open.date);
     const { s, p } = await loadSub(tx, customerId, subId);
-    const [row] = await tx
-      .update(subscriptions)
-      .set({ status: 'cancelled', cancelledAt: ctx.clock.now() })
-      .where(eq(subscriptions.id, s.id))
-      .returning();
+    const row = await setSub(tx, s._id, { status: 'cancelled', cancelledAt: ctx.clock.now() });
     return { subscription: toSubscription(row, p, istDate(ctx.clock.now())), effectiveDate: open.date, afterCutoff: open.afterCutoff };
   });
 }
@@ -214,13 +200,15 @@ export async function skipDate(ctx: Ctx, customerId: string, subId: string, date
   parse(isoDate, date);
   const open = await firstOpenDate(ctx);
   if (date < open.date) throw tooLate(date, open.date);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, date);
     const { s, p } = await loadSub(tx, customerId, subId);
     if (s.status === 'cancelled') throw conflict('Subscription is cancelled');
     if (!frequencyMatches(s, date) || inPause(s, date))
       return { skipped: false, effectiveDate: date, afterCutoff: open.afterCutoff, message: `No ${p.name} ${p.unit} delivery on ${date}, nothing to skip` };
-    await tx.insert(skips).values({ id: newId(), subscriptionId: s.id, date, createdBy: by, createdAt: ctx.clock.now() }).onConflictDoNothing();
+    if (!(await tx.Skip.exists({ subscriptionId: s._id, date })))
+      await tx.Skip.create({ _id: newId(), subscriptionId: s._id, date, createdBy: by, createdAt: ctx.clock.now() });
     return { skipped: true, effectiveDate: date, afterCutoff: open.afterCutoff, message: `${p.name} ${p.unit} skipped on ${date}` };
   });
 }
@@ -228,10 +216,11 @@ export async function skipDate(ctx: Ctx, customerId: string, subId: string, date
 export async function unskipDate(ctx: Ctx, customerId: string, subId: string, date: string) {
   const open = await firstOpenDate(ctx);
   if (date < open.date) throw tooLate(date, open.date);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, date);
     const { s } = await loadSub(tx, customerId, subId);
-    await tx.delete(skips).where(and(eq(skips.subscriptionId, s.id), eq(skips.date, date)));
+    await tx.Skip.deleteOne({ subscriptionId: s._id, date });
     return { effectiveDate: date, afterCutoff: open.afterCutoff };
   });
 }
@@ -244,11 +233,12 @@ export async function pauseRange(ctx: Ctx, customerId: string, subId: string, fr
   const start = from < open.date ? open.date : from;
   if (to < start) throw badRequest(`Pause must end on or after ${start}`);
   if (to > addDays(start, 365)) throw badRequest('Pause can be at most a year');
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, start);
     const { s, p } = await loadSub(tx, customerId, subId);
     if (s.status === 'cancelled') throw conflict('Subscription is cancelled');
-    const [row] = await tx.update(subscriptions).set({ pauseFrom: start, pauseTo: to }).where(eq(subscriptions.id, s.id)).returning();
+    const row = await setSub(tx, s._id, { pauseFrom: start, pauseTo: to });
     return { subscription: toSubscription(row, p, istDate(ctx.clock.now())), effectiveDate: start, afterCutoff: open.afterCutoff };
   });
 }
@@ -256,14 +246,15 @@ export async function pauseRange(ctx: Ctx, customerId: string, subId: string, fr
 /** End a pause: deliveries restart on the first open date */
 export async function resume(ctx: Ctx, customerId: string, subId: string) {
   const open = await firstOpenDate(ctx);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, open.date);
     const { s, p } = await loadSub(tx, customerId, subId);
     let set: Partial<SubRow> = {};
     if (s.pauseFrom && s.pauseTo && s.pauseTo >= open.date) {
       set = s.pauseFrom >= open.date ? { pauseFrom: null, pauseTo: null } : { pauseTo: addDays(open.date, -1) };
     }
-    const [row] = Object.keys(set).length ? await tx.update(subscriptions).set(set).where(eq(subscriptions.id, s.id)).returning() : [s];
+    const row = Object.keys(set).length ? await setSub(tx, s._id, set) : s;
     return { subscription: toSubscription(row, p, istDate(ctx.clock.now())), effectiveDate: open.date, afterCutoff: open.afterCutoff };
   });
 }
@@ -281,15 +272,15 @@ export async function addOn(ctx: Ctx, customerId: string, body: unknown, source:
   const open = await firstOpenDate(ctx);
   if (b.date && b.date < open.date) throw tooLate(b.date, open.date);
   const date = b.date ?? open.date;
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await assertStillOpen(ctx, tx, date);
-    const [c] = await tx.select({ id: customers.id }).from(customers).where(eq(customers.id, customerId));
-    if (!c) throw notFound('Customer');
-    const [p] = await tx.select().from(products).where(eq(products.id, b.productId));
+    if (!(await tx.Customer.exists({ _id: customerId }))) throw notFound('Customer');
+    const p = await tx.Product.findById(b.productId).lean();
     if (!p || !p.isActive) throw badRequest('Product is not available');
     const id = newId();
-    await tx.insert(addOns).values({ id, customerId, productId: p.id, qty: b.qty, date, source, createdAt: ctx.clock.now() });
-    return { id, productId: p.id, productName: p.name, unit: p.unit, qty: b.qty, date, effectiveDate: date, afterCutoff: open.afterCutoff };
+    await tx.AddOn.create({ _id: id, customerId, productId: p._id, qty: b.qty, date, source, createdAt: ctx.clock.now() });
+    return { id, productId: p._id, productName: p.name, unit: p.unit, qty: b.qty, date, effectiveDate: date, afterCutoff: open.afterCutoff };
   });
 }
 
@@ -316,13 +307,14 @@ export async function supportAction(ctx: Ctx, customerId: string, body: unknown,
   const idem = key ?? b.idempotencyKey;
   if (!idem) throw badRequest('Idempotency-Key header or idempotencyKey is required');
   const scope = `support:${customerId}`;
-  const [cust] = await ctx.db.select({ name: customers.name }).from(customers).where(eq(customers.id, customerId));
+  const cust = await ctx.db.Customer.findById(customerId, { name: 1 }).lean();
   if (!cust) throw notFound('Customer');
-  const claim = await claimKey<SupportActionResult>(ctx.db, scope, idem);
+  const claim = await claimKey<SupportActionResult>(ctx.db, ctx.clock.now(), scope, idem);
   if (!claim.claimed) return claim.response;
   try {
     const result = await runSupportAction(ctx, customerId, cust.name, b.action);
-    await ctx.db.transaction(async (tx) => {
+    await withTx(ctx.mongo, async () => {
+      const tx = ctx.db;
       await completeKey(tx, scope, idem, result.result);
       await writeAudit(tx, ctx.clock.now(), actor, {
         action: `support.${b.action.type}`,

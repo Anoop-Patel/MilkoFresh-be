@@ -23,8 +23,35 @@ export async function riderAppRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
 
   app.get('/rider/me', rider, async (req) => {
     const r = await getRider(ctx, req.actor.id);
-    return { id: r.id, name: r.name, phone: r.phone, routeName: r.routeName };
+    return { id: r._id, name: r.name, phone: r.phone, routeName: r.routeName };
   });
+
+  /**
+   * The admin stop view plus what a rider needs at the door: phone to call, coordinates for
+   * Maps, delivery instructions and bottles to collect.
+   */
+  async function riderStops(riderId: string, date: string) {
+    const stops = await routeStops(ctx, riderId, date);
+    if (!stops.length) return stops;
+    const ids = stops.map((s) => s.orderId);
+    const [orders, custs] = await Promise.all([
+      ctx.db.Order.find({ _id: { $in: ids } }, { bottlesDue: 1 }).lean(),
+      ctx.db.Customer.find({ _id: { $in: stops.map((s) => s.customerId) } }, { phone: 1, lat: 1, lng: 1, deliveryInstructions: 1 }).lean(),
+    ]);
+    const om = new Map(orders.map((o) => [String(o._id), o]));
+    const cm = new Map(custs.map((c) => [c._id, c]));
+    return stops.map((s) => {
+      const c = cm.get(s.customerId);
+      return {
+        ...s,
+        phone: c?.phone ?? '',
+        lat: c?.lat,
+        lng: c?.lng,
+        deliveryInstructions: c?.deliveryInstructions ?? '',
+        bottlesDue: om.get(s.orderId)?.bottlesDue ?? 0,
+      };
+    });
+  }
 
   /** Today's route with stops, plus the timing the app needs for its countdown */
   app.get('/rider/route', rider, async (req) => {
@@ -35,7 +62,7 @@ export async function riderAppRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
     const lockoutAt = lockoutInstant(date, settings.riderLockoutTime);
     const r = await getRider(ctx, req.actor.id);
     return {
-      riderId: r.id,
+      riderId: r._id,
       routeName: r.routeName,
       date,
       serverTime: toIstIso(now),
@@ -43,7 +70,7 @@ export async function riderAppRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
       lockoutAt: toIstIso(lockoutAt),
       locked: now >= lockoutAt,
       offlineSyncGraceMinutes: settings.offlineSyncGraceMinutes,
-      stops: await routeStops(ctx, r.id, date),
+      stops: await riderStops(r._id, date),
     };
   });
 

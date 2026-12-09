@@ -1,5 +1,3 @@
-import { and, eq, gte, inArray, lt, lte, sql } from 'drizzle-orm';
-import { complaints, orders, payments, products, walletEntries } from '../../db/schema.js';
 import type { Ctx } from '../../context.js';
 import { badRequest } from '../../lib/errors.js';
 import { addDays, dateRange, daysBetween, istDate, istInstant, ISO_DATE, lockoutInstant } from '../../lib/time.js';
@@ -36,7 +34,7 @@ const dayStart = (d: string) => istInstant(d, '00:00');
 const istDay = (d: Date) => istDate(d);
 
 async function ordersIn(ctx: Ctx, from: string, to: string) {
-  return loadOrders(ctx.db, and(gte(orders.date, from), lte(orders.date, to)));
+  return loadOrders(ctx.db, { date: { $gte: from, $lte: to } });
 }
 
 function tally(list: OrderWithItems[], now: Date, s: Settings) {
@@ -57,17 +55,10 @@ function tally(list: OrderWithItems[], now: Date, s: Settings) {
 
 /** Ledger sums per IST day for some entry types */
 async function ledgerByDay(ctx: Ctx, from: string, to: string, types: string[], createdBy?: string) {
-  const rows = await ctx.db
-    .select({ amount: walletEntries.amount, createdAt: walletEntries.createdAt, type: walletEntries.type })
-    .from(walletEntries)
-    .where(
-      and(
-        inArray(walletEntries.type, types),
-        gte(walletEntries.createdAt, dayStart(from)),
-        lt(walletEntries.createdAt, dayStart(addDays(to, 1))),
-        createdBy ? eq(walletEntries.createdBy, createdBy) : undefined,
-      ),
-    );
+  const rows = await ctx.db.WalletEntry.find(
+    { type: { $in: types }, createdAt: { $gte: dayStart(from), $lt: dayStart(addDays(to, 1)) }, ...(createdBy ? { createdBy } : {}) },
+    { amount: 1, createdAt: 1, type: 1 },
+  ).lean();
   const m = new Map<string, number>();
   for (const r of rows) m.set(istDay(r.createdAt), (m.get(istDay(r.createdAt)) ?? 0) + r.amount);
   return { byDay: m, rows };
@@ -108,7 +99,7 @@ export async function dashboard(ctx: Ctx): Promise<DashboardSummary> {
   const t = tally(await ordersIn(ctx, today, today), now, settings);
   const sheet = await tomorrowSheet(ctx);
   const cust = await customerViews(ctx);
-  const [{ open }] = await ctx.db.select({ open: sql<number>`count(*)::int` }).from(complaints).where(eq(complaints.status, 'open'));
+  const open = await ctx.db.Complaint.countDocuments({ status: 'open' });
   return {
     today,
     onTimeDeliveryRate: t.planned ? t.onTime / t.planned : 0,
@@ -129,10 +120,7 @@ export async function dashboard(ctx: Ctx): Promise<DashboardSummary> {
 async function financeWindow(ctx: Ctx, from: string, to: string, settings: Settings) {
   const now = ctx.clock.now();
   const list = await ordersIn(ctx, from, to);
-  const pays = await ctx.db
-    .select()
-    .from(payments)
-    .where(and(eq(payments.status, 'captured'), gte(payments.createdAt, dayStart(from)), lt(payments.createdAt, dayStart(addDays(to, 1)))));
+  const pays = await ctx.db.Payment.find({ status: 'captured', createdAt: { $gte: dayStart(from), $lt: dayStart(addDays(to, 1)) } }).lean();
   const refunds = (await ledgerByDay(ctx, from, to, ['refund'])).byDay;
   const discounts = (await ledgerByDay(ctx, from, to, ['offer', 'reward'])).byDay;
   const daily: FinanceDay[] = dateRange(from, to).map((d) => {
@@ -178,18 +166,15 @@ export async function financeSummary(ctx: Ctx, fromQ?: string, toQ?: string): Pr
       byProductMap.set(i.productId, e);
     }
   }
-  const prodRows = await ctx.db.select().from(products);
+  const prodRows = await ctx.db.Product.find().lean();
   const byProduct = [...byProductMap.entries()]
     .map(([productId, v]) => {
-      const p = prodRows.find((x) => x.id === productId);
+      const p = prodRows.find((x) => x._id === productId);
       return { productId, productName: p?.name ?? '', unit: p?.unit ?? '', units: v.units, turnover: v.turnover };
     })
     .sort((a, b) => b.turnover - a.turnover);
 
-  const allPays = await ctx.db
-    .select()
-    .from(payments)
-    .where(and(gte(payments.createdAt, dayStart(from)), lt(payments.createdAt, dayStart(addDays(to, 1)))));
+  const allPays = await ctx.db.Payment.find({ createdAt: { $gte: dayStart(from), $lt: dayStart(addDays(to, 1)) } }).lean();
   const byMethod = (['upi', 'card', 'netbanking'] as PaymentMethod[]).map((m) => {
     const ok = allPays.filter((p) => p.method === m && p.status === 'captured');
     return { method: m, amount: ok.reduce((s, p) => s + p.amount, 0), count: ok.length };
@@ -225,8 +210,8 @@ export async function wastageReport(ctx: Ctx, fromQ?: string, toQ?: string): Pro
   const { from, to } = window(now, fromQ, toQ);
   const settings = await getSettings(ctx.db);
   const list = await ordersIn(ctx, from, to);
-  const prodRows = await ctx.db.select().from(products);
-  const cat = new Map(prodRows.map((p) => [p.id, p.category]));
+  const prodRows = await ctx.db.Product.find().lean();
+  const cat = new Map(prodRows.map((p) => [p._id, p.category]));
   const byProduct = new Map<string, { packed: number; wasted: number }>();
   const byReason = new Map<NotDeliveredReason, number>();
   const days: WastageDay[] = dateRange(from, to).map((d) => {
@@ -261,7 +246,7 @@ export async function wastageReport(ctx: Ctx, fromQ?: string, toQ?: string): Pro
     days,
     byProduct: [...byProduct.entries()]
       .map(([productId, v]) => {
-        const p = prodRows.find((x) => x.id === productId);
+        const p = prodRows.find((x) => x._id === productId);
         return { productId, productName: p?.name ?? '', unit: p?.unit ?? '', packed: v.packed, wasted: v.wasted, wasteRate: v.packed ? v.wasted / v.packed : 0 };
       })
       .sort((a, b) => b.wasted - a.wasted || b.packed - a.packed),

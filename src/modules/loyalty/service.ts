@@ -3,10 +3,9 @@
  * Every credit goes through the wallet ledger with a deterministic idempotency key, and grants
  * have unique indexes, so nothing is ever granted twice.
  */
-import { and, asc, desc, eq, gte, inArray, lt, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client.js';
-import { addOns, customers, demandLocks, milestones, orders, products, referrals, rewardGrants, scratchCards, subscriptions } from '../../db/schema.js';
+import type { MilestoneDoc, Models, ReferralDoc, RewardGrantDoc, ScratchCardDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { badRequest, notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -42,14 +41,14 @@ export function computeStreak(rows: StreakOrder[], now: Date, settings: Settings
   return streak;
 }
 
-export async function streaksFor(db: Db, customerIds: string[], now: Date, settings: Settings): Promise<Map<string, number>> {
+export async function streaksFor(db: Models, customerIds: string[], now: Date, settings: Settings): Promise<Map<string, number>> {
   const out = new Map<string, number>(customerIds.map((id) => [id, 0]));
   if (!customerIds.length) return out;
   const today = istDate(now);
-  const rows = await db
-    .select({ customerId: orders.customerId, date: orders.date, status: orders.status, reason: orders.reason, markedAt: orders.markedAt })
-    .from(orders)
-    .where(and(inArray(orders.customerId, customerIds), gte(orders.date, addDays(today, -400)), lte(orders.date, today)));
+  const rows = await db.Order.find(
+    { customerId: { $in: customerIds }, date: { $gte: addDays(today, -400), $lte: today } },
+    { customerId: 1, date: 1, status: 1, reason: 1, markedAt: 1 },
+  ).lean();
   const by = new Map<string, StreakOrder[]>();
   for (const r of rows) by.set(r.customerId, [...(by.get(r.customerId) ?? []), r]);
   for (const [id, list] of by) out.set(id, computeStreak(list, now, settings));
@@ -63,23 +62,21 @@ export function levelFor(growth: GrowthSettings, tenureDays: number, streak: num
 }
 
 /** Days since the earliest active plan started */
-export async function tenuresFor(db: Db, customerIds: string[], today: string): Promise<Map<string, number>> {
+export async function tenuresFor(db: Models, customerIds: string[], today: string): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (!customerIds.length) return out;
-  const rows = await db
-    .select({ customerId: subscriptions.customerId, start: sql<string>`min(${subscriptions.startDate})::text` })
-    .from(subscriptions)
-    .where(and(inArray(subscriptions.customerId, customerIds), eq(subscriptions.status, 'active'), lte(subscriptions.startDate, today)))
-    .groupBy(subscriptions.customerId);
-  for (const r of rows) out.set(r.customerId, Math.max(0, daysBetween(r.start, today)));
+  const rows = await db.Subscription.find({ customerId: { $in: customerIds }, status: 'active', startDate: { $lte: today } }, { customerId: 1, startDate: 1 }).lean();
+  const earliest = new Map<string, string>();
+  for (const r of rows) if (!earliest.has(r.customerId) || r.startDate < earliest.get(r.customerId)!) earliest.set(r.customerId, r.startDate);
+  for (const [id, start] of earliest) out.set(id, Math.max(0, daysBetween(start, today)));
   return out;
 }
 
 // ---------- Milestones ----------
 
-type MilestoneRow = typeof milestones.$inferSelect;
+type MilestoneRow = MilestoneDoc;
 export const toMilestone = (m: MilestoneRow): Milestone => ({
-  id: m.id,
+  id: m._id,
   streakDays: m.streakDays,
   badge: m.badge,
   rewardKind: m.rewardKind as Milestone['rewardKind'],
@@ -99,32 +96,30 @@ const milestoneSchema = z.object({
   isActive: z.boolean(),
 });
 
-async function validateMilestone(db: Db, m: z.infer<typeof milestoneSchema>, selfId?: string) {
+async function validateMilestone(db: Models, m: z.infer<typeof milestoneSchema>, selfId?: string) {
   if (m.rewardKind === 'wallet_credit' && !(m.rewardAmount > 0)) throw badRequest('Wallet credit must be more than 0');
   if (m.rewardKind === 'free_addon') {
     if (!m.rewardProductId || !m.rewardQty) throw badRequest('Free add-on needs a product and a quantity');
-    const [p] = await db.select().from(products).where(eq(products.id, m.rewardProductId));
+    const p = await db.Product.findById(m.rewardProductId).lean();
     if (!p) throw badRequest('Reward product not found');
   }
-  const same = await db.select({ id: milestones.id }).from(milestones).where(eq(milestones.streakDays, m.streakDays));
-  if (same.some((x) => x.id !== selfId)) throw badRequest(`A milestone for ${m.streakDays} days already exists`);
+  const same = await db.Milestone.find({ streakDays: m.streakDays }, { _id: 1 }).lean();
+  if (same.some((x) => x._id !== selfId)) throw badRequest(`A milestone for ${m.streakDays} days already exists`);
 }
 
-export async function listMilestones(db: Db): Promise<Milestone[]> {
-  return (await db.select().from(milestones).orderBy(asc(milestones.streakDays))).map(toMilestone);
+export async function listMilestones(db: Models): Promise<Milestone[]> {
+  return (await db.Milestone.find().sort({ streakDays: 1 }).lean()).map(toMilestone);
 }
 
 export async function createMilestone(ctx: Ctx, body: unknown, actor: Actor): Promise<Milestone> {
   const b = parse(milestoneSchema, body);
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     await validateMilestone(tx, b);
-    const [row] = await tx
-      .insert(milestones)
-      .values({ id: newId(), ...b, rewardProductId: b.rewardProductId ?? null, rewardQty: b.rewardQty ?? null })
-      .returning();
+    const row = (await tx.Milestone.create({ _id: newId(), ...b, rewardProductId: b.rewardProductId ?? null, rewardQty: b.rewardQty ?? null })).toObject();
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'milestone.create',
-      entity: { type: 'milestone', id: row.id, label: row.badge },
+      entity: { type: 'milestone', id: row._id, label: row.badge },
       summary: `Created milestone ${row.badge} at ${row.streakDays} days`,
     });
     return toMilestone(row);
@@ -133,17 +128,18 @@ export async function createMilestone(ctx: Ctx, body: unknown, actor: Actor): Pr
 
 export async function updateMilestone(ctx: Ctx, id: string, body: unknown, actor: Actor): Promise<Milestone> {
   const patch = parse(milestoneSchema.partial(), body ?? {});
-  return ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(milestones).where(eq(milestones.id, id));
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const cur = await tx.Milestone.findById(id).lean();
     if (!cur) throw notFound('Milestone');
     const before = toMilestone(cur);
     const next = { ...before, ...patch };
     await validateMilestone(tx, next as z.infer<typeof milestoneSchema>, id);
-    const [row] = await tx
-      .update(milestones)
-      .set({ ...patch, rewardProductId: next.rewardProductId ?? null, rewardQty: next.rewardQty ?? null })
-      .where(eq(milestones.id, id))
-      .returning();
+    const row = (await tx.Milestone.findOneAndUpdate(
+      { _id: id },
+      { $set: { ...patch, rewardProductId: next.rewardProductId ?? null, rewardQty: next.rewardQty ?? null } },
+      { returnDocument: 'after' },
+    ).lean())!;
     const changes = diff(before as unknown as Record<string, unknown>, patch);
     await writeAudit(tx, ctx.clock.now(), actor, {
       action: 'milestone.update',
@@ -155,10 +151,10 @@ export async function updateMilestone(ctx: Ctx, id: string, body: unknown, actor
   });
 }
 
-type GrantRow = typeof rewardGrants.$inferSelect;
+type GrantRow = RewardGrantDoc;
 function toGrant(g: GrantRow, customerName: string): RewardGrant {
   return {
-    id: g.id,
+    id: g._id,
     customerId: g.customerId,
     customerName,
     milestoneId: g.milestoneId,
@@ -171,81 +167,68 @@ function toGrant(g: GrantRow, customerName: string): RewardGrant {
   };
 }
 
-export async function listRewards(db: Db, q: { from?: string; to?: string; customerId?: string }): Promise<RewardGrant[]> {
-  const where = [];
-  if (q.customerId) where.push(eq(rewardGrants.customerId, q.customerId));
-  if (q.from) where.push(gte(rewardGrants.grantedAt, istInstant(q.from, '00:00')));
-  if (q.to) where.push(lt(rewardGrants.grantedAt, istInstant(addDays(q.to, 1), '00:00')));
-  const rows = await db
-    .select({ g: rewardGrants, name: customers.name })
-    .from(rewardGrants)
-    .innerJoin(customers, eq(customers.id, rewardGrants.customerId))
-    .where(where.length ? and(...where) : undefined)
-    .orderBy(desc(rewardGrants.grantedAt));
-  return rows.map((r) => toGrant(r.g, r.name));
+export async function listRewards(db: Models, q: { from?: string; to?: string; customerId?: string }): Promise<RewardGrant[]> {
+  const filter: Record<string, unknown> = {};
+  if (q.customerId) filter.customerId = q.customerId;
+  if (q.from || q.to)
+    filter.grantedAt = {
+      ...(q.from ? { $gte: istInstant(q.from, '00:00') } : {}),
+      ...(q.to ? { $lt: istInstant(addDays(q.to, 1), '00:00') } : {}),
+    };
+  const rows = await db.RewardGrant.find(filter).sort({ grantedAt: -1 }).lean();
+  const names = await customerNames(db, rows.map((r) => r.customerId));
+  return rows.map((r) => toGrant(r, names.get(r.customerId) ?? ''));
 }
 
-/** First delivery date not yet locked, read-only (safe inside a transaction) */
-async function nextOpenDateTx(tx: Db, now: Date) {
+async function customerNames(db: Models, ids: string[]) {
+  const rows = ids.length ? await db.Customer.find({ _id: { $in: [...new Set(ids)] } }, { name: 1 }).lean() : [];
+  return new Map(rows.map((r) => [r._id, r.name]));
+}
+
+/** First delivery date not yet locked, read-only (safe inside withTx) */
+async function nextOpenDateTx(db: Models, now: Date) {
   let d = addDays(istDate(now), 1);
-  for (;;) {
-    const [l] = await tx.select().from(demandLocks).where(eq(demandLocks.deliveryDate, d));
-    if (!l) return d;
-    d = addDays(d, 1);
-  }
+  while (await db.DemandLock.exists({ _id: d })) d = addDays(d, 1);
+  return d;
 }
 
 /**
  * Grant every active milestone the customer's streak has reached and that was not granted before.
  * The (customer, milestone) unique index and the ledger key make this safe to call repeatedly.
  */
-export async function grantMilestones(tx: Db, now: Date, customerId: string): Promise<RewardGrant[]> {
-  const settings = await getSettings(tx);
-  const streak = (await streaksFor(tx, [customerId], now, settings)).get(customerId) ?? 0;
+export async function grantMilestones(db: Models, now: Date, customerId: string): Promise<RewardGrant[]> {
+  const settings = await getSettings(db);
+  const streak = (await streaksFor(db, [customerId], now, settings)).get(customerId) ?? 0;
   if (!streak) return [];
-  const reached = await tx
-    .select()
-    .from(milestones)
-    .where(and(eq(milestones.isActive, true), lte(milestones.streakDays, streak)));
-  const [cust] = await tx.select({ name: customers.name }).from(customers).where(eq(customers.id, customerId));
+  const reached = await db.Milestone.find({ isActive: true, streakDays: { $lte: streak } }).lean();
+  const cust = await db.Customer.findById(customerId, { name: 1 }).lean();
   const granted: RewardGrant[] = [];
   for (const m of reached) {
+    // Unique (customerId, milestoneId): checked first, and the index stops a racing second grant
+    if (await db.RewardGrant.exists({ customerId, milestoneId: m._id })) continue;
     let value = m.rewardAmount;
     let productName: string | null = null;
-    let product: typeof products.$inferSelect | undefined;
-    if (m.rewardKind === 'free_addon' && m.rewardProductId) {
-      [product] = await tx.select().from(products).where(eq(products.id, m.rewardProductId));
+    const product = m.rewardKind === 'free_addon' && m.rewardProductId ? await db.Product.findById(m.rewardProductId).lean() : null;
+    if (m.rewardKind === 'free_addon') {
       if (!product) continue;
       value = product.price * (m.rewardQty ?? 1);
       productName = `${product.name} ${product.unit}`;
     }
-    const [g] = await tx
-      .insert(rewardGrants)
-      .values({ id: newId(), customerId, milestoneId: m.id, badge: m.badge, streakDays: m.streakDays, rewardKind: m.rewardKind, value, productName, grantedAt: now })
-      .onConflictDoNothing()
-      .returning();
-    if (!g) continue; // already granted
+    const g = (
+      await db.RewardGrant.create({ _id: newId(), customerId, milestoneId: m._id, badge: m.badge, streakDays: m.streakDays, rewardKind: m.rewardKind, value, productName, grantedAt: now })
+    ).toObject();
     if (m.rewardKind === 'wallet_credit') {
-      await postEntry(tx, {
+      await postEntry(db, {
         customerId,
         type: 'reward',
         amount: m.rewardAmount,
         description: `Milestone reward: ${m.badge} (${m.streakDays} day streak)`,
         createdBy: 'system',
-        idempotencyKey: `milestone:${m.id}:${customerId}`,
+        idempotencyKey: `milestone:${m._id}:${customerId}`,
         at: now,
       });
     } else if (product) {
-      await tx.insert(addOns).values({
-        id: newId(),
-        customerId,
-        productId: product.id,
-        qty: m.rewardQty ?? 1,
-        date: await nextOpenDateTx(tx, now),
-        unitPrice: 0,
-        source: 'reward',
-        createdAt: now,
-      });
+      await db.AddOn.create({ _id: newId(), customerId, productId: product._id, qty: m.rewardQty ?? 1, date: await nextOpenDateTx(db, now), unitPrice: 0, source: 'reward', createdAt: now });
     }
     granted.push(toGrant(g, cust?.name ?? ''));
   }
@@ -285,7 +268,8 @@ export async function updateGrowthSettings(ctx: Ctx, body: unknown, actor: Actor
   if (new Set(names).size !== names.length) throw badRequest('Level names must be unique');
   if (b.scratchCard.enabled && !b.scratchCard.prizes.length) throw badRequest('Add at least one scratch card prize');
   const next: GrowthSettings = { ...b, levels: b.levels.map((l) => ({ ...l, id: l.id || newId() })) };
-  return ctx.db.transaction(async (tx) => {
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
     const cur = await getGrowthSettings(tx);
     const now = ctx.clock.now();
     await saveGrowthSettings(tx, next, now);
@@ -302,18 +286,17 @@ export async function updateGrowthSettings(ctx: Ctx, body: unknown, actor: Actor
 
 // ---------- Referrals ----------
 
-type ReferralRow = typeof referrals.$inferSelect;
+type ReferralRow = ReferralDoc;
 
-export async function listReferrals(db: Db, status?: ReferralStatus, customerId?: string): Promise<Referral[]> {
-  const where = [];
-  if (status) where.push(eq(referrals.status, status));
-  if (customerId) where.push(eq(referrals.referrerId, customerId));
-  const rows = await db.select().from(referrals).where(where.length ? and(...where) : undefined).orderBy(desc(referrals.createdAt));
-  const ids = [...new Set(rows.flatMap((r) => [r.referrerId, r.refereeId]))];
-  const names = ids.length ? await db.select({ id: customers.id, name: customers.name }).from(customers).where(inArray(customers.id, ids)) : [];
-  const name = (id: string) => names.find((n) => n.id === id)?.name ?? '';
+export async function listReferrals(db: Models, status?: ReferralStatus, customerId?: string): Promise<Referral[]> {
+  const filter: Record<string, unknown> = {};
+  if (status) filter.status = status;
+  if (customerId) filter.referrerId = customerId;
+  const rows = await db.Referral.find(filter).sort({ createdAt: -1 }).lean();
+  const names = await customerNames(db, rows.flatMap((r) => [r.referrerId, r.refereeId]));
+  const name = (id: string) => names.get(id) ?? '';
   return rows.map((r: ReferralRow) => ({
-    id: r.id,
+    id: r._id,
     code: r.code,
     referrerId: r.referrerId,
     referrerName: name(r.referrerId),
@@ -327,64 +310,59 @@ export async function listReferrals(db: Db, status?: ReferralStatus, customerId?
 }
 
 /** Record that a new customer signed up with a referral code. Blocks obvious self-referrals. */
-export async function createReferral(tx: Db, now: Date, refereeId: string, code: string) {
-  const [referrer] = await tx.select().from(customers).where(eq(customers.referralCode, code.trim().toUpperCase()));
+export async function createReferral(db: Models, now: Date, refereeId: string, code: string) {
+  const referrer = await db.Customer.findOne({ referralCode: code.trim().toUpperCase() }).lean();
   if (!referrer) throw badRequest('Referral code not found', 'invalid_referral_code');
-  if (referrer.id === refereeId) throw badRequest('You cannot use your own referral code', 'invalid_referral_code');
-  const [referee] = await tx.select().from(customers).where(eq(customers.id, refereeId));
+  if (referrer._id === refereeId) throw badRequest('You cannot use your own referral code', 'invalid_referral_code');
+  if (await db.Referral.exists({ refereeId })) return; // one referral per referee (unique index)
+  const referee = await db.Customer.findById(refereeId).lean();
   let blockReason: string | null = null;
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (referee?.deviceId && referee.deviceId === referrer.deviceId) blockReason = 'Same device as the referrer';
   else if (referee?.address && norm(referee.address) === norm(referrer.address)) blockReason = 'Same address as the referrer';
-  await tx
-    .insert(referrals)
-    .values({ id: newId(), code: referrer.referralCode, referrerId: referrer.id, refereeId, status: blockReason ? 'blocked' : 'pending', blockReason, createdAt: now })
-    .onConflictDoNothing();
+  await db.Referral.create({ _id: newId(), code: referrer.referralCode, referrerId: referrer._id, refereeId, status: blockReason ? 'blocked' : 'pending', blockReason, createdAt: now });
 }
 
-/** Credit both sides once the referee's first paid delivery happened */
-export async function creditReferralIfDue(tx: Db, now: Date, refereeId: string) {
-  const [ref] = await tx.select().from(referrals).where(and(eq(referrals.refereeId, refereeId), eq(referrals.status, 'pending')));
+/** Credit both sides once the referee's first paid delivery happened. Call inside withTx. */
+export async function creditReferralIfDue(db: Models, now: Date, refereeId: string) {
+  const ref = await db.Referral.findOne({ refereeId, status: 'pending' }).lean();
   if (!ref) return;
-  const growth = await getGrowthSettings(tx);
+  const growth = await getGrowthSettings(db);
   if (!growth.referral.enabled) return;
-  const [{ n }] = await tx
-    .select({ n: sql<number>`count(*)::int` })
-    .from(referrals)
-    .where(and(eq(referrals.referrerId, ref.referrerId), eq(referrals.status, 'credited')));
+  const n = await db.Referral.countDocuments({ referrerId: ref.referrerId, status: 'credited' });
   if (n >= growth.referral.maxPerReferrer) {
-    await tx.update(referrals).set({ status: 'blocked', blockReason: 'Referrer reached the referral limit' }).where(eq(referrals.id, ref.id));
+    await db.Referral.updateOne({ _id: ref._id }, { $set: { status: 'blocked', blockReason: 'Referrer reached the referral limit' } });
     return;
   }
-  const [referee] = await tx.select({ name: customers.name }).from(customers).where(eq(customers.id, refereeId));
+  const referee = await db.Customer.findById(refereeId, { name: 1 }).lean();
   if (growth.referral.referrerCredit > 0)
-    await postEntry(tx, {
+    await postEntry(db, {
       customerId: ref.referrerId,
       type: 'reward',
       amount: growth.referral.referrerCredit,
       description: `Referral reward: ${referee?.name ?? 'a friend'} got their first delivery`,
       createdBy: 'system',
-      idempotencyKey: `referral:${ref.id}:referrer`,
+      idempotencyKey: `referral:${ref._id}:referrer`,
       at: now,
     });
   if (growth.referral.refereeCredit > 0)
-    await postEntry(tx, {
+    await postEntry(db, {
       customerId: refereeId,
       type: 'reward',
       amount: growth.referral.refereeCredit,
       description: 'Welcome reward for joining with a referral code',
       createdBy: 'system',
-      idempotencyKey: `referral:${ref.id}:referee`,
+      idempotencyKey: `referral:${ref._id}:referee`,
       at: now,
     });
-  await tx.update(referrals).set({ status: 'credited', creditedAt: now }).where(eq(referrals.id, ref.id));
+  await db.Referral.updateOne({ _id: ref._id }, { $set: { status: 'credited', creditedAt: now } });
 }
 
 // ---------- Scratch cards ----------
 
-type CardRow = typeof scratchCards.$inferSelect;
+type CardRow = ScratchCardDoc;
 const toCard = (c: CardRow, customerName: string): ScratchCard => ({
-  id: c.id,
+  id: c._id,
   customerId: c.customerId,
   customerName,
   paymentId: c.paymentId,
@@ -394,56 +372,47 @@ const toCard = (c: CardRow, customerName: string): ScratchCard => ({
   createdAt: toIstIso(c.createdAt),
 });
 
-export async function listScratchCards(db: Db, customerId?: string): Promise<ScratchCard[]> {
-  const rows = await db
-    .select({ c: scratchCards, name: customers.name })
-    .from(scratchCards)
-    .innerJoin(customers, eq(customers.id, scratchCards.customerId))
-    .where(customerId ? eq(scratchCards.customerId, customerId) : undefined)
-    .orderBy(desc(scratchCards.createdAt));
-  return rows.map((r) => toCard(r.c, r.name));
+export async function listScratchCards(db: Models, customerId?: string): Promise<ScratchCard[]> {
+  const rows = await db.ScratchCard.find(customerId ? { customerId } : {}).sort({ createdAt: -1 }).lean();
+  const names = await customerNames(db, rows.map((r) => r.customerId));
+  return rows.map((r) => toCard(r, names.get(r.customerId) ?? ''));
 }
 
 /** Issue a card for a captured recharge if enabled, within the monthly budget. One card per payment. */
-export async function maybeIssueScratchCard(tx: Db, now: Date, random: () => number, customerId: string, paymentId: string, amount: number) {
-  const g = await getGrowthSettings(tx);
+export async function maybeIssueScratchCard(db: Models, now: Date, random: () => number, customerId: string, paymentId: string, amount: number) {
+  const g = await getGrowthSettings(db);
   const sc = g.scratchCard;
   if (!sc.enabled || amount < sc.minRecharge || !sc.prizes.length) return;
+  if (await db.ScratchCard.exists({ paymentId })) return;
   const monthStart = istInstant(`${istDate(now).slice(0, 7)}-01`, '00:00');
-  const [{ spent }] = await tx
-    .select({ spent: sql<number>`coalesce(sum(${scratchCards.amount}), 0)::int` })
-    .from(scratchCards)
-    .where(gte(scratchCards.createdAt, monthStart));
+  const spent = (await db.ScratchCard.find({ createdAt: { $gte: monthStart } }, { amount: 1 }).lean()).reduce((s, c) => s + c.amount, 0);
   const affordable = sc.prizes.filter((p) => p.amount === 0 || spent + p.amount <= sc.monthlyBudget);
   if (!affordable.length) return;
   const total = affordable.reduce((s, p) => s + p.weight, 0);
   let r = random() * total;
   const prize = affordable.find((p) => (r -= p.weight) < 0) ?? affordable[affordable.length - 1];
-  await tx
-    .insert(scratchCards)
-    .values({ id: newId(), customerId, paymentId, prize: prize.label, amount: prize.amount, createdAt: now })
-    .onConflictDoNothing();
+  await db.ScratchCard.create({ _id: newId(), customerId, paymentId, prize: prize.label, amount: prize.amount, createdAt: now });
 }
 
+/** Scratch a card: credits its amount once (conditional flip of `scratched`, ledger key scratch:<id>) */
 export async function scratchCard(ctx: Ctx, customerId: string, cardId: string): Promise<ScratchCard> {
-  return ctx.db.transaction(async (tx) => {
-    const [card] = await tx.select().from(scratchCards).where(and(eq(scratchCards.id, cardId), eq(scratchCards.customerId, customerId))).for('update');
+  return withTx(ctx.mongo, async () => {
+    const db = ctx.db;
+    const card = await db.ScratchCard.findOne({ _id: cardId, customerId }).lean();
     if (!card) throw notFound('Scratch card');
     const now = ctx.clock.now();
-    if (!card.scratched) {
-      if (card.amount > 0)
-        await postEntry(tx, {
-          customerId,
-          type: 'reward',
-          amount: card.amount,
-          description: `Scratch card: ${card.prize}`,
-          createdBy: 'system',
-          idempotencyKey: `scratch:${card.id}`,
-          at: now,
-        });
-      await tx.update(scratchCards).set({ scratched: true, scratchedAt: now }).where(eq(scratchCards.id, card.id));
-    }
-    const [name] = await tx.select({ name: customers.name }).from(customers).where(eq(customers.id, customerId));
-    return toCard({ ...card, scratched: true }, name?.name ?? '');
+    const flipped = await db.ScratchCard.updateOne({ _id: card._id, scratched: false }, { $set: { scratched: true, scratchedAt: now } });
+    if (flipped.modifiedCount && card.amount > 0)
+      await postEntry(db, {
+        customerId,
+        type: 'reward',
+        amount: card.amount,
+        description: `Scratch card: ${card.prize}`,
+        createdBy: 'system',
+        idempotencyKey: `scratch:${card._id}`,
+        at: now,
+      });
+    const cust = await db.Customer.findById(customerId, { name: 1 }).lean();
+    return toCard({ ...card, scratched: true }, cust?.name ?? '');
   });
 }

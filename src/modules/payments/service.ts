@@ -5,9 +5,9 @@
  * and the payment row is locked while crediting, so checkout verification and the webhook can arrive
  * in any order, any number of times, and the wallet is credited once.
  */
-import { and, desc, eq, gte, lt } from 'drizzle-orm';
 import { z } from 'zod';
-import { customers, offerRedemptions, payments } from '../../db/schema.js';
+import type { PaymentDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Ctx } from '../../context.js';
 import { AppError, badRequest, notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -15,18 +15,18 @@ import { addDays, istInstant, toIstIso } from '../../lib/time.js';
 import { parse } from '../../lib/validate.js';
 import { maybeIssueScratchCard } from '../loyalty/service.js';
 import { rechargeBonus, redemptionsFor } from '../offers/service.js';
-import { offers } from '../../db/schema.js';
 import { postEntry } from '../wallet/service.js';
 import { verifyPaymentSignature, verifyWebhookSignature } from './signature.js';
 import type { Payment, PaymentMethod, PaymentStatus } from '../../types/api.js';
 
-const unavailable = (what: string) => new AppError(503, 'payments_unavailable', `${what} is not configured on this server (set the Razorpay test keys in .env)`);
+const unavailable = (what: string) =>
+  new AppError(503, 'payments_not_configured', `${what} is not configured on this server: set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET and RAZORPAY_WEBHOOK_SECRET in .env`);
 
 const toMethod = (m: string | null | undefined): PaymentMethod => (m === 'card' || m === 'netbanking' || m === 'upi' ? m : 'upi');
 
-type Row = typeof payments.$inferSelect;
+type Row = PaymentDoc;
 const toPayment = (p: Row, customerName: string): Payment => ({
-  id: p.id,
+  id: p._id,
   razorpayOrderId: p.razorpayOrderId,
   razorpayPaymentId: p.razorpayPaymentId,
   customerId: p.customerId,
@@ -50,7 +50,7 @@ export async function createRecharge(ctx: Ctx, customerId: string, body: unknown
   if (!ctx.razorpay.keyId || !ctx.razorpay.keySecret) throw unavailable('Razorpay');
   const now = ctx.clock.now();
   // Offer is checked now so the app can show the bonus; it is re-checked when crediting
-  const offer = b.offerCode ? await ctx.db.transaction((tx) => rechargeBonus(tx, now, customerId, b.offerCode!, b.amount)) : null;
+  const offer = b.offerCode ? await rechargeBonus(ctx.db, now, customerId, b.offerCode, b.amount) : null;
   const id = newId();
   let order;
   try {
@@ -58,13 +58,13 @@ export async function createRecharge(ctx: Ctx, customerId: string, body: unknown
   } catch (e) {
     throw new AppError(502, 'razorpay_error', `Could not create the Razorpay order: ${(e as Error).message}`);
   }
-  await ctx.db.insert(payments).values({
-    id,
+  await ctx.db.Payment.create({
+    _id: id,
     razorpayOrderId: order.id,
     customerId,
     amount: b.amount,
     bonus: offer?.bonus ?? 0,
-    offerId: offer?.offer.id ?? null,
+    offerId: offer?.offer._id ?? null,
     offerCode: offer?.offer.code ?? null,
     status: 'pending',
     createdAt: now,
@@ -81,10 +81,11 @@ export async function creditPayment(
   method: string | null,
   amountCheck?: number,
 ) {
-  return ctx.db.transaction(async (tx) => {
-    const [p] = await tx.select().from(payments).where(eq(payments.razorpayOrderId, razorpayOrderId)).for('update');
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const p = await tx.Payment.findOne({ razorpayOrderId }).lean();
     if (!p) throw notFound('Payment');
-    const [cust] = await tx.select({ name: customers.name }).from(customers).where(eq(customers.id, p.customerId));
+    const cust = await tx.Customer.findById(p.customerId, { name: 1 }).lean();
     if (p.status === 'captured') return { payment: toPayment(p, cust?.name ?? ''), credited: false };
     if (amountCheck !== undefined && amountCheck !== p.amount) throw badRequest('Captured amount does not match the order', 'amount_mismatch');
     const now = ctx.clock.now();
@@ -95,14 +96,19 @@ export async function creditPayment(
       description: `Recharge via Razorpay (${toMethod(method).toUpperCase()})`,
       createdBy: 'customer',
       idempotencyKey: `razorpay:${razorpayPaymentId}`,
-      paymentId: p.id,
+      paymentId: p._id,
       at: now,
     });
+    if (!created) {
+      // verify and webhook raced: the other one credited; report its result
+      const cur = await tx.Payment.findById(p._id).lean();
+      return { payment: toPayment(cur ?? p, cust?.name ?? ''), credited: false };
+    }
     let bonus = 0;
-    if (created && p.offerId && p.bonus > 0) {
-      const [o] = await tx.select().from(offers).where(eq(offers.id, p.offerId));
+    if (p.offerId && p.bonus > 0) {
+      const o = await tx.Offer.findById(p.offerId).lean();
       // Usage limit is checked again at credit time, so two parallel checkouts cannot both get the bonus
-      if (o && (await redemptionsFor(tx, o.id, p.customerId)) < o.usageLimitPerCustomer) {
+      if (o && (await redemptionsFor(tx, o._id, p.customerId)) < o.usageLimitPerCustomer) {
         bonus = p.bonus;
         await postEntry(tx, {
           customerId: p.customerId,
@@ -111,19 +117,19 @@ export async function creditPayment(
           description: `Offer ${o.code}: ₹${bonus / 100} bonus on ₹${p.amount / 100} recharge`,
           createdBy: 'system',
           idempotencyKey: `razorpay:${razorpayPaymentId}:bonus`,
-          paymentId: p.id,
+          paymentId: p._id,
           at: now,
         });
-        await tx.insert(offerRedemptions).values({ id: newId(), offerId: o.id, customerId: p.customerId, discount: bonus, paymentId: p.id, createdAt: now }).onConflictDoNothing();
+        await tx.OfferRedemption.create({ _id: newId(), offerId: o._id, customerId: p.customerId, discount: bonus, paymentId: p._id, createdAt: now });
       }
     }
-    const [row] = await tx
-      .update(payments)
-      .set({ status: 'captured', razorpayPaymentId, verifiedBy: via, method: toMethod(method), bonus, capturedAt: now })
-      .where(eq(payments.id, p.id))
-      .returning();
-    if (created) await maybeIssueScratchCard(tx, now, ctx.random, p.customerId, p.id, p.amount);
-    return { payment: toPayment(row, cust?.name ?? ''), credited: created };
+    const row = (await tx.Payment.findOneAndUpdate(
+      { _id: p._id },
+      { $set: { status: 'captured', razorpayPaymentId, verifiedBy: via, method: toMethod(method), bonus, capturedAt: now } },
+      { returnDocument: 'after' },
+    ).lean())!;
+    await maybeIssueScratchCard(tx, now, ctx.random, p.customerId, p._id, p.amount);
+    return { payment: toPayment(row, cust?.name ?? ''), credited: true };
   });
 }
 
@@ -139,12 +145,12 @@ export async function verifyRecharge(ctx: Ctx, customerId: string, body: unknown
   if (!ctx.razorpay.keySecret) throw unavailable('Razorpay');
   if (!verifyPaymentSignature(b.razorpayOrderId, b.razorpayPaymentId, b.razorpaySignature, ctx.razorpay.keySecret))
     throw badRequest('Payment signature is invalid', 'invalid_signature');
-  const [p] = await ctx.db.select().from(payments).where(and(eq(payments.razorpayOrderId, b.razorpayOrderId), eq(payments.customerId, customerId)));
+  const p = await ctx.db.Payment.findOne({ razorpayOrderId: b.razorpayOrderId, customerId }).lean();
   if (!p) throw notFound('Payment');
   const info = p.status === 'captured' ? null : await ctx.razorpay.fetchPayment(b.razorpayPaymentId);
   const r = await creditPayment(ctx, b.razorpayOrderId, b.razorpayPaymentId, 'signature', info?.method ?? null);
-  const [c] = await ctx.db.select({ balance: customers.walletBalance }).from(customers).where(eq(customers.id, customerId));
-  return { payment: r.payment, credited: r.credited, walletBalance: c.balance };
+  const c = await ctx.db.Customer.findById(customerId, { walletBalance: 1 }).lean();
+  return { payment: r.payment, credited: r.credited, walletBalance: c?.walletBalance ?? 0 };
 }
 
 interface WebhookEvent {
@@ -165,29 +171,28 @@ export async function handleWebhook(ctx: Ctx, rawBody: string, signature: string
   }
   const pay = evt.payload?.payment?.entity;
   if (!pay?.order_id) return { ok: true, ignored: evt.event };
-  const [p] = await ctx.db.select().from(payments).where(eq(payments.razorpayOrderId, pay.order_id));
+  const p = await ctx.db.Payment.findOne({ razorpayOrderId: pay.order_id }).lean();
   if (!p) return { ok: true, ignored: 'unknown order' }; // not ours; acknowledge so Razorpay stops retrying
   if (evt.event === 'payment.captured' || evt.event === 'order.paid') {
     const r = await creditPayment(ctx, pay.order_id, pay.id, 'webhook', pay.method ?? null, pay.amount);
     return { ok: true, credited: r.credited };
   }
   if (evt.event === 'payment.failed' && p.status === 'pending') {
-    await ctx.db.update(payments).set({ status: 'failed', razorpayPaymentId: null, method: toMethod(pay.method) }).where(and(eq(payments.id, p.id), eq(payments.status, 'pending')));
+    await ctx.db.Payment.updateOne({ _id: p._id, status: 'pending' }, { $set: { status: 'failed', method: toMethod(pay.method) } });
   }
   return { ok: true };
 }
 
 export async function listPayments(ctx: Ctx, q: { from?: string; to?: string; status?: string; customerId?: string }): Promise<Payment[]> {
-  const where = [];
-  if (q.from) where.push(gte(payments.createdAt, istInstant(q.from, '00:00')));
-  if (q.to) where.push(lt(payments.createdAt, istInstant(addDays(q.to, 1), '00:00')));
-  if (q.status) where.push(eq(payments.status, q.status));
-  if (q.customerId) where.push(eq(payments.customerId, q.customerId));
-  const rows = await ctx.db
-    .select({ p: payments, name: customers.name })
-    .from(payments)
-    .innerJoin(customers, eq(customers.id, payments.customerId))
-    .where(where.length ? and(...where) : undefined)
-    .orderBy(desc(payments.createdAt));
-  return rows.map((r) => toPayment(r.p, r.name));
+  const filter: Record<string, unknown> = {};
+  if (q.from || q.to)
+    filter.createdAt = {
+      ...(q.from ? { $gte: istInstant(q.from, '00:00') } : {}),
+      ...(q.to ? { $lt: istInstant(addDays(q.to, 1), '00:00') } : {}),
+    };
+  if (q.status) filter.status = q.status;
+  if (q.customerId) filter.customerId = q.customerId;
+  const rows = await ctx.db.Payment.find(filter).sort({ createdAt: -1 }).lean();
+  const names = await ctx.db.Customer.find({ _id: { $in: [...new Set(rows.map((r) => r.customerId))] } }, { name: 1 }).lean();
+  return rows.map((r) => toPayment(r, names.find((n) => n._id === r.customerId)?.name ?? ''));
 }

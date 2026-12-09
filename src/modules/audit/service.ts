@@ -1,6 +1,4 @@
-import { and, desc, eq, gte, lt } from 'drizzle-orm';
-import type { Db } from '../../db/client.js';
-import { auditEvents } from '../../db/schema.js';
+import type { Models } from '../../db/models.js';
 import type { Actor, Ctx } from '../../context.js';
 import { newId } from '../../lib/ids.js';
 import { addDays, istInstant, toIstIso } from '../../lib/time.js';
@@ -13,10 +11,10 @@ export interface AuditInput {
   changes?: { field: string; from: unknown; to: unknown }[];
 }
 
-/** Write one audit row. Call inside the same transaction as the change it describes. */
-export async function writeAudit(tx: Db, at: Date, actor: Actor, input: AuditInput) {
-  await tx.insert(auditEvents).values({
-    id: newId(),
+/** Write one audit row. Call inside the same withTx as the change it describes. */
+export async function writeAudit(db: Models, at: Date, actor: Actor, input: AuditInput) {
+  await db.Audit.create({
+    _id: newId(),
     at,
     actorType: actor.type,
     actorId: actor.id,
@@ -45,20 +43,18 @@ export async function listAudit(
   ctx: Ctx,
   q: { actorType?: string; entityType?: string; entityId?: string; from?: string; to?: string },
 ): Promise<AuditEvent[]> {
-  const where = [];
-  if (q.actorType) where.push(eq(auditEvents.actorType, q.actorType));
-  if (q.entityType) where.push(eq(auditEvents.entityType, q.entityType));
-  if (q.entityId) where.push(eq(auditEvents.entityId, q.entityId));
-  if (q.from) where.push(gte(auditEvents.at, istInstant(q.from, '00:00')));
-  if (q.to) where.push(lt(auditEvents.at, istInstant(addDays(q.to, 1), '00:00')));
-  const rows = await ctx.db
-    .select()
-    .from(auditEvents)
-    .where(where.length ? and(...where) : undefined)
-    .orderBy(desc(auditEvents.at))
-    .limit(500);
+  const filter: Record<string, unknown> = {};
+  if (q.actorType) filter.actorType = q.actorType;
+  if (q.entityType) filter.entityType = q.entityType;
+  if (q.entityId) filter.entityId = q.entityId;
+  if (q.from || q.to)
+    filter.at = {
+      ...(q.from ? { $gte: istInstant(q.from, '00:00') } : {}),
+      ...(q.to ? { $lt: istInstant(addDays(q.to, 1), '00:00') } : {}),
+    };
+  const rows = await ctx.db.Audit.find(filter).sort({ at: -1 }).limit(500).lean();
   return rows.map((r) => ({
-    id: r.id,
+    id: r._id,
     at: toIstIso(r.at),
     actor: { type: r.actorType as AuditEvent['actor']['type'], id: r.actorId, name: r.actorName },
     action: r.action,

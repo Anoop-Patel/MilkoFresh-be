@@ -14,10 +14,9 @@
  * - Every action, whatever the decision, is written as a rider_sync_events row.
  * - delivered charges the wallet exactly once (ledger key order:<id>:charge); not_delivered never charges.
  */
-import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client.js';
-import { customers, orders, riderActions, riders, riderSyncEvents } from '../../db/schema.js';
+import type { Models, OrderDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Ctx } from '../../context.js';
 import { badRequest } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -74,11 +73,11 @@ export async function measureSkew(ctx: Ctx, riderId: string, header: string | un
   const device = header ? new Date(header) : null;
   if (device && !Number.isNaN(device.getTime())) {
     const skew = Math.round((device.getTime() - now.getTime()) / 1000);
-    await ctx.db.update(riders).set({ clockSkewSeconds: skew, skewMeasuredAt: now }).where(eq(riders.id, riderId));
+    await ctx.db.Rider.updateOne({ _id: riderId }, { $set: { clockSkewSeconds: skew, skewMeasuredAt: now } });
     return skew;
   }
-  const [r] = await ctx.db.select({ skew: riders.clockSkewSeconds }).from(riders).where(eq(riders.id, riderId));
-  return r?.skew ?? 0;
+  const r = await ctx.db.Rider.findById(riderId, { clockSkewSeconds: 1 }).lean();
+  return r?.clockSkewSeconds ?? 0;
 }
 
 export async function processAction(
@@ -99,13 +98,14 @@ export async function processAction(
   if (corrected > receivedAt) corrected = receivedAt; // a phone cannot capture in the future
   const queuedOffline = opts.viaSync || receivedAt.getTime() - corrected.getTime() > OFFLINE_THRESHOLD_MS;
 
-  return ctx.db.transaction(async (tx) => {
-    const settings = await getSettings(tx);
-    const [order] = await tx.select().from(orders).where(eq(orders.id, a.orderId)).for('update');
+  return withTx(ctx.mongo, async () => {
+    const db = ctx.db;
+    const settings = await getSettings(db);
+    const order = await db.Order.findById(a.orderId).lean();
 
-    const record = async (decision: SyncDecision, reason: string, original?: SyncDecision) => {
-      await tx.insert(riderSyncEvents).values({
-        id: newId(),
+    const event = async (decision: SyncDecision, reason: string) =>
+      db.RiderSyncEvent.create({
+        _id: newId(),
         actionId: a.actionId,
         riderId,
         orderId: a.orderId,
@@ -118,12 +118,8 @@ export async function processAction(
         decision,
         reason,
       });
-      if (!original)
-        await tx
-          .insert(riderActions)
-          .values({ actionId: a.actionId, riderId, orderId: a.orderId, action: a.action, decision, reason, createdAt: receivedAt })
-          .onConflictDoNothing();
-      const [o] = order ? await tx.select({ status: orders.status }).from(orders).where(eq(orders.id, a.orderId)) : [];
+    const result = async (decision: SyncDecision, reason: string, original?: SyncDecision): Promise<ActionResult> => {
+      const o = await db.Order.findById(a.orderId, { status: 1 }).lean();
       return {
         actionId: a.actionId,
         orderId: a.orderId,
@@ -133,100 +129,124 @@ export async function processAction(
         correctedTime: toIstIso(corrected),
         clockSkewSeconds: opts.skewSeconds,
         orderStatus: o?.status ?? 'unknown',
-      } satisfies ActionResult;
+      };
     };
 
-    // 1. Same actionId seen before: idempotent replay
-    const [prev] = await tx.select().from(riderActions).where(eq(riderActions.actionId, a.actionId));
-    if (prev) return record('duplicate', `Already processed: ${prev.decision} (${prev.reason})`, prev.decision as SyncDecision);
+    // 1. Same actionId seen before: idempotent replay, nothing changes
+    const prev = await db.RiderAction.findById(a.actionId).lean();
+    if (prev) {
+      const reason = `Already processed: ${prev.decision} (${prev.reason})`;
+      await event('duplicate', reason);
+      return result('duplicate', reason, prev.decision as SyncDecision);
+    }
 
-    // 2. The order must be on this rider's route
-    if (!order || order.riderId !== riderId) return record('rejected_conflict', 'Order is not on this rider\'s route');
-
-    // 3. Lockout and offline grace, on the corrected capture time
-    const lockout = lockoutInstant(order.date, settings.riderLockoutTime);
-    const graceEnd = new Date(lockout.getTime() + settings.offlineSyncGraceMinutes * 60_000);
+    // 2. Decide
     let decision: SyncDecision;
     let reason: string;
-    if (corrected >= lockout) {
+    let original: SyncDecision | undefined;
+    const lockout = order ? lockoutInstant(order.date, settings.riderLockoutTime) : null;
+    const graceEnd = lockout ? new Date(lockout.getTime() + settings.offlineSyncGraceMinutes * 60_000) : null;
+    const lateBy = lockout ? Math.ceil((receivedAt.getTime() - lockout.getTime()) / 60_000) : 0;
+    if (!order || order.riderId !== riderId) {
+      decision = 'rejected_conflict';
+      reason = "Order is not on this rider's route";
+    } else if (corrected >= lockout!) {
       decision = 'rejected_late';
       reason = `Captured at ${toIstIso(corrected)}, after the ${settings.riderLockoutTime} lockout`;
-    } else if (receivedAt < lockout) {
+    } else if (receivedAt > graceEnd!) {
+      decision = 'rejected_late';
+      reason = `Captured before the lockout but synced ${lateBy} min after it, beyond the ${settings.offlineSyncGraceMinutes} min grace`;
+    } else if (order.status !== 'pending') {
+      // 3. The order already has an outcome from another action
+      if (order.status === a.action) {
+        decision = 'duplicate';
+        original = 'accepted';
+        reason = `Order already marked ${order.status} by another action`;
+      } else {
+        decision = 'rejected_conflict';
+        reason = `Order already marked ${order.status}${order.markedAt ? ` at ${toIstIso(order.markedAt)}` : ''}`;
+      }
+    } else if (receivedAt < lockout!) {
       decision = 'accepted';
       reason = 'Captured and received before the lockout';
-    } else if (receivedAt <= graceEnd) {
-      decision = 'accepted_late';
-      reason = `Captured before the lockout, synced ${Math.ceil((receivedAt.getTime() - lockout.getTime()) / 60_000)} min after it (grace ${settings.offlineSyncGraceMinutes} min)`;
     } else {
-      decision = 'rejected_late';
-      reason = `Captured before the lockout but synced ${Math.ceil((receivedAt.getTime() - lockout.getTime()) / 60_000)} min after it, beyond the ${settings.offlineSyncGraceMinutes} min grace`;
-    }
-    if (decision === 'rejected_late') return record(decision, reason);
-
-    // 4. The order already has an outcome from another action
-    if (order.status !== 'pending') {
-      if (order.status === a.action) return record('duplicate', `Order already marked ${order.status} by another action`, 'accepted');
-      return record('rejected_conflict', `Order already marked ${order.status}${order.markedAt ? ` at ${toIstIso(order.markedAt)}` : ''}`);
+      decision = 'accepted_late';
+      reason = `Captured before the lockout, synced ${lateBy} min after it (grace ${settings.offlineSyncGraceMinutes} min)`;
     }
 
-    // 5. Apply
-    await applyOutcome(tx, receivedAt, order, a, corrected, queuedOffline);
-    return record(decision, reason);
+    // 4. Claim the actionId first: the unique _id stops a concurrent copy (withTx re-runs it as a duplicate)
+    await db.RiderAction.create({ _id: a.actionId, riderId, orderId: a.orderId, action: a.action, decision, reason, createdAt: receivedAt });
+
+    // 5. Apply. The pending -> outcome flip is conditional, so two different actions can never both win.
+    if ((decision === 'accepted' || decision === 'accepted_late') && order) {
+      let applied: boolean;
+      try {
+        applied = await applyOutcome(db, receivedAt, order, a, corrected, queuedOffline);
+      } catch (e) {
+        // Without transactions, free the claim so the phone's retry is processed again
+        if (!ctx.mongo.transactions) await db.RiderAction.deleteOne({ _id: a.actionId });
+        throw e;
+      }
+      if (!applied) {
+        decision = 'rejected_conflict';
+        reason = 'Order was marked by another action at the same time';
+        await db.RiderAction.updateOne({ _id: a.actionId }, { $set: { decision, reason } });
+      }
+    }
+    await event(decision, reason);
+    return result(decision, reason, original);
   });
 }
 
-async function applyOutcome(
-  tx: Db,
-  now: Date,
-  order: typeof orders.$inferSelect,
-  a: RiderActionInput,
-  corrected: Date,
-  queuedOffline: boolean,
-) {
+async function applyOutcome(db: Models, now: Date, order: OrderDoc, a: RiderActionInput, corrected: Date, queuedOffline: boolean): Promise<boolean> {
   const proof = a.proof ? { ...a.proof, capturedAt: toIstIso(corrected) } : null;
   if (a.action === 'not_delivered') {
-    await tx
-      .update(orders)
-      .set({ status: 'not_delivered', reason: a.reason!, markedAt: corrected, proof, syncedOffline: queuedOffline, actionId: a.actionId })
-      .where(eq(orders.id, order.id));
-    return;
+    const r = await db.Order.updateOne(
+      { _id: order._id, status: 'pending' },
+      { $set: { status: 'not_delivered', reason: a.reason!, markedAt: corrected, proof, syncedOffline: queuedOffline, actionId: a.actionId } },
+    );
+    return r.modifiedCount === 1;
   }
+  const flipped = await db.Order.updateOne(
+    { _id: order._id, status: 'pending' },
+    {
+      $set: {
+        status: 'delivered',
+        reason: null,
+        markedAt: corrected,
+        proof,
+        bottlesCollected: a.bottlesCollected ?? null,
+        cashCollected: order.paymentMode === 'cod' ? (a.cashCollected ?? 0) : (a.cashCollected ?? null),
+        syncedOffline: queuedOffline,
+        actionId: a.actionId,
+      },
+    },
+  );
+  if (flipped.modifiedCount !== 1) return false;
   let charged = false;
   if (order.paymentMode === 'wallet' && order.amount > 0) {
-    await postEntry(tx, {
+    // ledger key + the one-deduction-per-order index: charged exactly once
+    await postEntry(db, {
       customerId: order.customerId,
       type: 'deduction',
       amount: -order.amount,
       description: `Delivery on ${order.date}`,
       createdBy: 'system',
-      idempotencyKey: `order:${order.id}:charge`,
-      orderId: order.id,
+      idempotencyKey: `order:${order._id}:charge`,
+      orderId: order._id,
       at: now,
       allowNegative: true, // goods were handed over; the low balance warning handles top-ups
     });
     charged = true;
+    await db.Order.updateOne({ _id: order._id }, { $set: { charged: true } });
   }
-  await tx
-    .update(orders)
-    .set({
-      status: 'delivered',
-      reason: null,
-      markedAt: corrected,
-      proof,
-      bottlesCollected: a.bottlesCollected ?? null,
-      cashCollected: order.paymentMode === 'cod' ? (a.cashCollected ?? 0) : (a.cashCollected ?? null),
-      syncedOffline: queuedOffline,
-      actionId: a.actionId,
-      charged,
-    })
-    .where(eq(orders.id, order.id));
   const bottleChange = order.bottlesDue - (a.bottlesCollected ?? 0);
-  if (bottleChange !== 0)
-    await tx
-      .update(customers)
-      .set({ bottlesDue: sql`greatest(0, ${customers.bottlesDue} + ${bottleChange})` })
-      .where(eq(customers.id, order.customerId));
+  if (bottleChange !== 0) {
+    const c = await db.Customer.findOneAndUpdate({ _id: order.customerId }, { $inc: { bottlesDue: bottleChange } }, { returnDocument: 'after', projection: { bottlesDue: 1 } }).lean();
+    if (c && c.bottlesDue < 0) await db.Customer.updateOne({ _id: order.customerId }, { $set: { bottlesDue: 0 } });
+  }
   const paid = charged || (order.paymentMode === 'cod' && (a.cashCollected ?? 0) > 0);
-  if (paid) await creditReferralIfDue(tx, now, order.customerId);
-  await grantMilestones(tx, now, order.customerId);
+  if (paid) await creditReferralIfDue(db, now, order.customerId);
+  await grantMilestones(db, now, order.customerId);
+  return true;
 }

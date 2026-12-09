@@ -1,6 +1,4 @@
-import { and, asc, eq, gte, inArray, lte, type SQL } from 'drizzle-orm';
-import type { Db } from '../../db/client.js';
-import { orderItems, orders, riders } from '../../db/schema.js';
+import type { Models, OrderDoc, OrderItem } from '../../db/models.js';
 import type { Ctx } from '../../context.js';
 import { addDays, dateRange, istDate, lockoutInstant, to12h, toIstIso } from '../../lib/time.js';
 import { getSettings } from '../settings/store.js';
@@ -8,9 +6,10 @@ import { ensureLocks, lockedDates } from './locks.js';
 import { loadWorld, projectDate, type HeldBack } from './projection.js';
 import type { CustomerOrder, DeliveryStatus, NotDeliveredReason, Settings } from '../../types/api.js';
 
-export type OrderRow = typeof orders.$inferSelect;
-export type OrderItemRow = typeof orderItems.$inferSelect;
-export type OrderWithItems = OrderRow & { items: OrderItemRow[] };
+export type OrderRow = OrderDoc;
+export type OrderItemRow = OrderItem;
+/** Orders embed their items */
+export type OrderWithItems = OrderDoc;
 
 /**
  * Status as the clients see it: a stop still pending at the rider lockout reads as
@@ -29,16 +28,8 @@ export function effectiveState(o: Pick<OrderRow, 'status' | 'reason' | 'markedAt
   };
 }
 
-export async function loadOrders(db: Db, where: SQL | undefined): Promise<OrderWithItems[]> {
-  const rows = await db.select().from(orders).where(where).orderBy(asc(orders.date), asc(orders.routeSequence));
-  if (!rows.length) return [];
-  const items = await db
-    .select()
-    .from(orderItems)
-    .where(inArray(orderItems.orderId, rows.map((r) => r.id)));
-  const byOrder = new Map<string, OrderItemRow[]>();
-  for (const i of items) byOrder.set(i.orderId, [...(byOrder.get(i.orderId) ?? []), i]);
-  return rows.map((r) => ({ ...r, items: byOrder.get(r.id) ?? [] }));
+export async function loadOrders(db: Models, filter: Record<string, unknown>): Promise<OrderWithItems[]> {
+  return db.Order.find(filter).sort({ date: 1, routeSequence: 1 }).lean();
 }
 
 function heldNote(held: HeldBack[]) {
@@ -53,10 +44,10 @@ export async function customerOrders(ctx: Ctx, customerId: string, from: string,
   const settings = await getSettings(ctx.db);
   const world = await loadWorld(ctx.db, from, to, [customerId]);
   const customer = world.customers.get(customerId);
-  const riderRows = await ctx.db.select({ id: riders.id, name: riders.name }).from(riders);
-  const riderName = (id: string | null) => riderRows.find((r) => r.id === id)?.name ?? null;
+  const riderRows = await ctx.db.Rider.find({}, { name: 1 }).lean();
+  const riderName = (id: string | null) => riderRows.find((r) => r._id === id)?.name ?? null;
   const locks = await lockedDates(ctx.db, from, to);
-  const materialised = await loadOrders(ctx.db, and(eq(orders.customerId, customerId), gte(orders.date, from), lte(orders.date, to)));
+  const materialised = await loadOrders(ctx.db, { customerId, date: { $gte: from, $lte: to } });
   const byDate = new Map(materialised.map((o) => [o.date, o]));
 
   const out: CustomerOrder[] = [];
@@ -69,7 +60,7 @@ export async function customerOrders(ctx: Ctx, customerId: string, from: string,
       const st = effectiveState(order, now, settings);
       const future = date > today;
       out.push({
-        orderId: order.id,
+        orderId: order._id,
         date,
         status: future ? 'locked' : st.status === 'skipped' ? 'skipped' : (st.status as CustomerOrder['status']),
         items: order.items.map((i) => ({ productName: i.productName, unit: i.unit, qty: i.qty, ...(i.addOn ? { addOn: true } : {}) })),

@@ -19,10 +19,11 @@ import { riderAppRoutes } from './modules/rider-app/routes.js';
 import { riderAdminRoutes } from './modules/riders/routes.js';
 import { settingsRoutes } from './modules/settings/routes.js';
 import { toIstIso } from './lib/time.js';
+import { pingMongo } from './db/mongo.js';
 
 export async function buildApp(ctx: Ctx, opts: { logger?: boolean } = {}) {
   const app = Fastify({
-    logger: opts.logger ? { level: ctx.config.isProduction ? 'info' : 'info', redact: ['req.headers.authorization'] } : false,
+    logger: opts.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
     bodyLimit: 1_048_576,
   });
 
@@ -59,7 +60,12 @@ export async function buildApp(ctx: Ctx, opts: { logger?: boolean } = {}) {
 
   await app.register(
     async (api) => {
-      api.get('/health', async () => ({ ok: true, serverTime: toIstIso(ctx.clock.now()) }));
+      api.get('/health', async (_req, reply) => {
+        const up = await pingMongo(ctx.mongo);
+        const razorpay = ctx.razorpay.keyId && ctx.razorpay.keySecret && ctx.razorpay.webhookSecret ? 'configured' : 'missing';
+        reply.status(up ? 200 : 503);
+        return { ok: up, db: up ? 'up' : 'down', razorpay, transactions: ctx.mongo.transactions, serverTime: toIstIso(ctx.clock.now()) };
+      });
       for (const r of [
         authRoutes,
         productRoutes,

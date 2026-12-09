@@ -1,5 +1,3 @@
-import { and, eq, inArray } from 'drizzle-orm';
-import { customers, orders, riders } from '../../db/schema.js';
 import type { Ctx } from '../../context.js';
 import { istDate, lockoutInstant, toIstIso } from '../../lib/time.js';
 import { ensureLocks } from '../orders/locks.js';
@@ -10,7 +8,7 @@ import type { DeliveryStop, RouteProgress, Settings, TodayStatus } from '../../t
 export function toDeliveryStop(o: OrderWithItems, cust: { name: string; address: string }, now: Date, s: Settings): DeliveryStop {
   const st = effectiveState(o, now, s);
   return {
-    orderId: o.id,
+    orderId: o._id,
     customerId: o.customerId,
     customerName: cust.name,
     address: cust.address,
@@ -33,13 +31,10 @@ export async function routeStops(ctx: Ctx, riderId: string, date?: string): Prom
   const now = ctx.clock.now();
   const d = date ?? istDate(now);
   const settings = await getSettings(ctx.db);
-  const list = await loadOrders(ctx.db, and(eq(orders.riderId, riderId), eq(orders.date, d)));
+  const list = await loadOrders(ctx.db, { riderId, date: d });
   if (!list.length) return [];
-  const custs = await ctx.db
-    .select({ id: customers.id, name: customers.name, address: customers.address })
-    .from(customers)
-    .where(inArray(customers.id, list.map((o) => o.customerId)));
-  const map = new Map(custs.map((c) => [c.id, c]));
+  const custs = await ctx.db.Customer.find({ _id: { $in: list.map((o) => o.customerId) } }, { name: 1, address: 1 }).lean();
+  const map = new Map(custs.map((c) => [c._id, c]));
   return list
     .sort((a, b) => a.routeSequence - b.routeSequence)
     .map((o) => toDeliveryStop(o, map.get(o.customerId) ?? { name: '', address: '' }, now, settings));
@@ -51,15 +46,15 @@ export async function todayStatus(ctx: Ctx): Promise<TodayStatus> {
   const today = istDate(now);
   const settings = await getSettings(ctx.db);
   const lockoutAt = lockoutInstant(today, settings.riderLockoutTime);
-  const riderRows = await ctx.db.select().from(riders);
-  const todays = await ctx.db.select().from(orders).where(eq(orders.date, today));
+  const riderRows = await ctx.db.Rider.find().sort({ createdAt: 1 }).lean();
+  const todays = await ctx.db.Order.find({ date: today }).lean();
   const routes: RouteProgress[] = riderRows
-    .filter((r) => r.isActive || todays.some((o) => o.riderId === r.id))
+    .filter((r) => r.isActive || todays.some((o) => o.riderId === r._id))
     .map((r) => {
-      const mine = todays.filter((o) => o.riderId === r.id).map((o) => ({ o, st: effectiveState(o, now, settings) }));
+      const mine = todays.filter((o) => o.riderId === r._id).map((o) => ({ o, st: effectiveState(o, now, settings) }));
       const marked = mine.map((x) => x.o.markedAt).filter((d): d is Date => !!d).sort((a, b) => a.getTime() - b.getTime());
       return {
-        riderId: r.id,
+        riderId: r._id,
         riderName: r.name,
         routeName: r.routeName,
         total: mine.length,

@@ -4,8 +4,9 @@ coverage/
 .env
 .env.*
 !.env.example
-# local PGlite database files
+# development JWT secret, generated on first boot
+.jwt-secret
+# local data directories
 data/
-.pglite/
 *.log
 .DS_Store

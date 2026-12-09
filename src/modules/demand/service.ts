@@ -1,5 +1,3 @@
-import { and, eq, gte, inArray, lt } from 'drizzle-orm';
-import { addOns, orders, products, riders, skips, subscriptions } from '../../db/schema.js';
 import type { Ctx } from '../../context.js';
 import { addDays, cutoffInstant, istDate, WEEKDAY_NAMES, weekday } from '../../lib/time.js';
 import { ensureLocks, lockInfo } from '../orders/locks.js';
@@ -25,17 +23,17 @@ export async function demandSheet(ctx: Ctx, date: string): Promise<DemandSheet> 
   const projected = projectDate(world, date);
   let list: SheetOrder[];
   if (info.locked) {
-    const rows = await loadOrders(ctx.db, eq(orders.date, date));
+    const rows = await loadOrders(ctx.db, { date });
     list = rows.map((o) => ({ customerId: o.customerId, riderId: o.riderId, items: o.items.map((i) => ({ productId: i.productId, qty: i.qty, addOn: i.addOn })) }));
   } else {
     list = projected.filter((p) => p.items.length).map((p) => ({ customerId: p.customerId, riderId: p.riderId, items: p.items }));
   }
-  const prodRows = await ctx.db.select().from(products);
+  const prodRows = await ctx.db.Product.find().lean();
   const lines = new Map<string, DemandLine>();
   const line = (productId: string) => {
     let l = lines.get(productId);
     if (!l) {
-      const p = prodRows.find((x) => x.id === productId);
+      const p = prodRows.find((x) => x._id === productId);
       l = { productId, productName: p?.name ?? '', unit: p?.unit ?? '', subscriptionQty: 0, addOnQty: 0, totalQty: 0, skippedQty: 0 };
       lines.set(productId, l);
     }
@@ -54,7 +52,7 @@ export async function demandSheet(ctx: Ctx, date: string): Promise<DemandSheet> 
     }
   }
   for (const p of projected) for (const h of p.held) line(h.productId).skippedQty += h.qty;
-  const riderRows = await ctx.db.select({ id: riders.id, name: riders.name }).from(riders);
+  const riderRows = await ctx.db.Rider.find({}, { name: 1 }).lean();
   const out = [...lines.values()].map((l) => ({ ...l, totalQty: l.subscriptionQty + l.addOnQty }));
   out.sort((a, b) => a.productName.localeCompare(b.productName) || a.unit.localeCompare(b.unit));
   return {
@@ -66,7 +64,7 @@ export async function demandSheet(ctx: Ctx, date: string): Promise<DemandSheet> 
     totalOrders: list.filter((o) => o.items.length).length,
     byRider: [...byRider.entries()].map(([riderId, m]) => ({
       riderId,
-      riderName: riderRows.find((r) => r.id === riderId)?.name ?? '',
+      riderName: riderRows.find((r) => r._id === riderId)?.name ?? '',
       lines: [...m.entries()].map(([productId, qty]) => ({ productId, qty })),
     })),
   };
@@ -121,39 +119,36 @@ export async function forecast(ctx: Ctx, date?: string): Promise<DemandForecast>
     for (const wd of weeks) {
       const wc = cutoffInstant(wd, settings.orderCutoffTime);
       const winStart = new Date(wc.getTime() - msLeft);
-      const adds = await ctx.db
-        .select({ productId: addOns.productId, qty: addOns.qty })
-        .from(addOns)
-        .where(and(eq(addOns.date, wd), gte(addOns.createdAt, winStart), lt(addOns.createdAt, wc)));
+      const adds = await ctx.db.AddOn.find({ date: wd, createdAt: { $gte: winStart, $lt: wc } }, { productId: 1, qty: 1 }).lean();
       for (const a of adds) lateAddOns.set(a.productId, (lateAddOns.get(a.productId) ?? 0) + a.qty / weeks.length);
-      const sk = await ctx.db
-        .select({ productId: subscriptions.productId, qty: subscriptions.quantity })
-        .from(skips)
-        .innerJoin(subscriptions, eq(subscriptions.id, skips.subscriptionId))
-        .where(and(eq(skips.date, wd), gte(skips.createdAt, winStart), lt(skips.createdAt, wc)));
-      for (const s of sk) lateSkips.set(s.productId, (lateSkips.get(s.productId) ?? 0) + s.qty / weeks.length);
+      const sk = await ctx.db.Skip.find({ date: wd, createdAt: { $gte: winStart, $lt: wc } }, { subscriptionId: 1 }).lean();
+      const subsOf = await ctx.db.Subscription.find({ _id: { $in: sk.map((x) => x.subscriptionId) } }, { productId: 1, quantity: 1 }).lean();
+      for (const k of sk) {
+        const s = subsOf.find((x) => x._id === k.subscriptionId);
+        if (s) lateSkips.set(s.productId, (lateSkips.get(s.productId) ?? 0) + s.quantity / weeks.length);
+      }
     }
   }
-  const newSubs = await ctx.db.select().from(subscriptions).where(and(eq(subscriptions.startDate, d), eq(subscriptions.status, 'active')));
+  const newSubs = await ctx.db.Subscription.find({ startDate: d, status: 'active' }).lean();
   const newSignups = new Map<string, number>();
   for (const s of newSubs) newSignups.set(s.productId, (newSignups.get(s.productId) ?? 0) + s.quantity);
 
-  const prodRows = await ctx.db.select().from(products).where(eq(products.isActive, true));
-  const ids = new Set([...prodRows.map((p) => p.id), ...sheet.lines.map((l) => l.productId)]);
-  const allProducts = ids.size ? await ctx.db.select().from(products).where(inArray(products.id, [...ids])) : [];
+  const prodRows = await ctx.db.Product.find({ isActive: true }, { _id: 1 }).lean();
+  const ids = new Set([...prodRows.map((p) => p._id), ...sheet.lines.map((l) => l.productId)]);
+  const allProducts = ids.size ? await ctx.db.Product.find({ _id: { $in: [...ids] } }).lean() : [];
   const festival = settings.festivals.find((f) => f.date === d) ?? null;
   const lines: ForecastLine[] = allProducts
     .map((p) => {
-      const committedAll = sheet.lines.find((l) => l.productId === p.id)?.totalQty ?? 0;
-      const signups = Math.min(committedAll, newSignups.get(p.id) ?? 0);
+      const committedAll = sheet.lines.find((l) => l.productId === p._id)?.totalQty ?? 0;
+      const signups = Math.min(committedAll, newSignups.get(p._id) ?? 0);
       const committed = committedAll - signups;
-      const late = Math.round(lateAddOns.get(p.id) ?? 0);
-      const skipsExp = Math.round(lateSkips.get(p.id) ?? 0);
+      const late = Math.round(lateAddOns.get(p._id) ?? 0);
+      const skipsExp = Math.round(lateSkips.get(p._id) ?? 0);
       const base = Math.max(0, committed + late + signups - skipsExp);
       const festivalAdjustment = festival ? Math.round((base * festival.upliftPct) / 100) : 0;
       const fc = Math.max(0, base + festivalAdjustment);
       return {
-        productId: p.id,
+        productId: p._id,
         productName: p.name,
         unit: p.unit,
         committed,

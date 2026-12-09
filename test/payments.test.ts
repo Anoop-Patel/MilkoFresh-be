@@ -1,7 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { customers, offers, walletEntries } from '../src/db/schema.js';
 import { paymentSignature, verifyPaymentSignature, verifyWebhookSignature, webhookSignature } from '../src/modules/payments/signature.js';
 import { fakeRazorpay, ist, RZP, setup, TODAY, type TestEnv } from './helpers.js';
 
@@ -34,7 +32,7 @@ async function recharge(amount: number, offerCode?: string) {
   expect(r.status).toBe(200);
   return { token, order: r.body as { razorpayOrderId: string; bonus: number; keyId: string } };
 }
-const balance = async () => (await env.ctx.db.select().from(customers).where(eq(customers.id, env.fx.alice.id)))[0].walletBalance;
+const balance = async () => (await env.ctx.db.Customer.findById(env.fx.alice._id).lean())!.walletBalance;
 
 describe('wallet recharge crediting', () => {
   it('returns 503 when Razorpay keys are not configured', async () => {
@@ -42,7 +40,7 @@ describe('wallet recharge crediting', () => {
     const token = await env.customerToken();
     const r = await env.req('POST', '/api/app/wallet/recharge', { token, body: { amount: 100000 } });
     expect(r.status).toBe(503);
-    expect(r.body.code).toBe('payments_unavailable');
+    expect(r.body.code).toBe('payments_not_configured');
   });
 
   it('verify then webhook (twice) credits exactly once', async () => {
@@ -61,13 +59,13 @@ describe('wallet recharge crediting', () => {
       expect(w.body.credited).toBe(false);
     }
     expect(await balance()).toBe(150000);
-    const recharges = await env.ctx.db.select().from(walletEntries).where(eq(walletEntries.type, 'recharge'));
-    expect(recharges.filter((r) => r.customerId === env.fx.alice.id)).toHaveLength(2); // opening balance + this one
+    const recharges = await env.ctx.db.WalletEntry.find({ type: 'recharge' }).lean();
+    expect(recharges.filter((r) => r.customerId === env.fx.alice._id)).toHaveLength(2); // opening balance + this one
   });
 
   it('webhook first then verify also credits once, with the offer bonus once', async () => {
     env = await setup(ist(TODAY, '10:00'));
-    await env.ctx.db.insert(offers).values({ id: 'o-2k', code: 'RECHARGE2K', title: '₹100 bonus', type: 'recharge_bonus', value: 10000, minRecharge: 200000, eligibility: 'all_customers', startDate: '2026-12-01', endDate: '2026-12-31', usageLimitPerCustomer: 3, createdAt: ist(TODAY, '09:00') });
+    await env.ctx.db.Offer.create({ _id: 'o-2k', code: 'RECHARGE2K', title: '₹100 bonus', type: 'recharge_bonus', value: 10000, minRecharge: 200000, eligibility: 'all_customers', startDate: '2026-12-01', endDate: '2026-12-31', usageLimitPerCustomer: 3, createdAt: ist(TODAY, '09:00') });
     const { token, order } = await recharge(200000, 'recharge2k');
     expect(order.bonus).toBe(10000);
     const raw = webhookBody(order.razorpayOrderId, 'pay_B', 200000);
@@ -95,7 +93,7 @@ describe('wallet recharge crediting', () => {
 
   it('applies percent_off_recharge with its cap on the server', async () => {
     env = await setup(ist(TODAY, '10:00'));
-    await env.ctx.db.insert(offers).values({ id: 'o-m10', code: 'MONTH10', title: '10%', type: 'percent_off_recharge', value: 10, minRecharge: 180000, maxDiscount: 20000, eligibility: 'all_customers', startDate: '2026-12-01', endDate: '2026-12-31', usageLimitPerCustomer: 1, createdAt: ist(TODAY, '09:00') });
+    await env.ctx.db.Offer.create({ _id: 'o-m10', code: 'MONTH10', title: '10%', type: 'percent_off_recharge', value: 10, minRecharge: 180000, maxDiscount: 20000, eligibility: 'all_customers', startDate: '2026-12-01', endDate: '2026-12-31', usageLimitPerCustomer: 1, createdAt: ist(TODAY, '09:00') });
     expect((await recharge(180000, 'MONTH10')).order.bonus).toBe(18000);
     expect((await recharge(300000, 'MONTH10')).order.bonus).toBe(20000);
     const token = await env.customerToken();

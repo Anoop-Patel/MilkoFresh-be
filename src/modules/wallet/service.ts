@@ -1,7 +1,6 @@
-import { desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client.js';
-import { customers, walletEntries } from '../../db/schema.js';
+import type { Models, WalletEntryDoc } from '../../db/models.js';
+import { withTx } from '../../db/mongo.js';
 import type { Actor, Ctx } from '../../context.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { newId } from '../../lib/ids.js';
@@ -10,11 +9,11 @@ import { parse } from '../../lib/validate.js';
 import { writeAudit } from '../audit/service.js';
 import type { WalletEntry, WalletEntryType } from '../../types/api.js';
 
-type EntryRow = typeof walletEntries.$inferSelect;
+type EntryRow = WalletEntryDoc;
 
 export function toWalletEntry(r: EntryRow): WalletEntry {
   return {
-    id: r.id,
+    id: r._id,
     customerId: r.customerId,
     type: r.type as WalletEntryType,
     amount: r.amount,
@@ -44,60 +43,51 @@ export interface PostEntryInput {
 }
 
 /**
- * Post one ledger entry and move the cached balance in the same transaction.
- * The customer row is locked first (FOR UPDATE) so concurrent posts serialise; the unique
- * idempotency key is the final guarantee against double charges and double credits.
+ * Post one ledger entry and move the cached balance. Call inside withTx.
+ *
+ * The entry is inserted first: its unique idempotency key (and the one-charge-per-order index) is the
+ * guard, so a second post with the same key never moves money. The balance then moves with an atomic
+ * $inc (conditional on enough balance for debits), and the entry records the resulting balance.
  * Returns { created: false } with the existing entry when the key was already used.
  */
-export async function postEntry(tx: Db, input: PostEntryInput): Promise<{ entry: WalletEntry; created: boolean }> {
-  const [cust] = await tx
-    .select({ id: customers.id, balance: customers.walletBalance })
-    .from(customers)
-    .where(eq(customers.id, input.customerId))
-    .for('update');
+export async function postEntry(db: Models, input: PostEntryInput): Promise<{ entry: WalletEntry; created: boolean }> {
+  const existing = await db.WalletEntry.findOne({ idempotencyKey: input.idempotencyKey }).lean();
+  if (existing) return { entry: toWalletEntry(existing), created: false };
+  const cust = await db.Customer.findById(input.customerId, { walletBalance: 1 }).lean();
   if (!cust) throw notFound('Customer');
 
-  const [existing] = await tx.select().from(walletEntries).where(eq(walletEntries.idempotencyKey, input.idempotencyKey));
-  if (existing) return { entry: toWalletEntry(existing), created: false };
-
-  const balanceAfter = cust.balance + input.amount;
-  if (input.amount < 0 && balanceAfter < 0 && !input.allowNegative) throw badRequest('Debit is more than the wallet balance');
-
-  const inserted = await tx
-    .insert(walletEntries)
-    .values({
-      id: newId(),
-      customerId: input.customerId,
-      type: input.type,
-      amount: input.amount,
-      balanceAfter,
-      description: input.description,
-      reason: input.reason ?? null,
-      createdBy: input.createdBy,
-      idempotencyKey: input.idempotencyKey,
-      orderId: input.orderId ?? null,
-      paymentId: input.paymentId ?? null,
-      createdAt: input.at,
-    })
-    .onConflictDoNothing({ target: walletEntries.idempotencyKey })
-    .returning();
-  if (!inserted.length) {
-    const [again] = await tx.select().from(walletEntries).where(eq(walletEntries.idempotencyKey, input.idempotencyKey));
-    return { entry: toWalletEntry(again), created: false };
+  const id = newId();
+  await db.WalletEntry.create({
+    _id: id,
+    customerId: input.customerId,
+    type: input.type,
+    amount: input.amount,
+    balanceAfter: cust.walletBalance + input.amount,
+    description: input.description,
+    reason: input.reason ?? null,
+    createdBy: input.createdBy,
+    idempotencyKey: input.idempotencyKey,
+    orderId: input.orderId ?? null,
+    paymentId: input.paymentId ?? null,
+    createdAt: input.at,
+  });
+  const guard = input.amount < 0 && !input.allowNegative ? { walletBalance: { $gte: -input.amount } } : {};
+  const after = await db.Customer.findOneAndUpdate(
+    { _id: input.customerId, ...guard },
+    { $inc: { walletBalance: input.amount } },
+    { returnDocument: 'after', projection: { walletBalance: 1 } },
+  ).lean();
+  if (!after) {
+    await db.WalletEntry.deleteOne({ _id: id });
+    throw badRequest('Debit is more than the wallet balance');
   }
-  await tx
-    .update(customers)
-    .set({ walletBalance: sql`${customers.walletBalance} + ${input.amount}` })
-    .where(eq(customers.id, input.customerId));
-  return { entry: toWalletEntry(inserted[0]), created: true };
+  await db.WalletEntry.updateOne({ _id: id }, { $set: { balanceAfter: after.walletBalance } });
+  const row = await db.WalletEntry.findById(id).lean();
+  return { entry: toWalletEntry(row!), created: true };
 }
 
-export async function listEntries(db: Db, customerId: string): Promise<WalletEntry[]> {
-  const rows = await db
-    .select()
-    .from(walletEntries)
-    .where(eq(walletEntries.customerId, customerId))
-    .orderBy(desc(walletEntries.createdAt), desc(walletEntries.balanceAfter));
+export async function listEntries(db: Models, customerId: string): Promise<WalletEntry[]> {
+  const rows = await db.WalletEntry.find({ customerId }).sort({ createdAt: -1, balanceAfter: -1 }).lean();
   return rows.map(toWalletEntry);
 }
 
@@ -114,13 +104,14 @@ export async function adjustWallet(ctx: Ctx, customerId: string, body: unknown, 
   const idem = key ?? b.idempotencyKey;
   if (!idem) throw badRequest('Idempotency-Key header or idempotencyKey is required');
   const ledgerKey = `admin-adjust:${idem}`;
-  return ctx.db.transaction(async (tx) => {
-    const [existing] = await tx.select().from(walletEntries).where(eq(walletEntries.idempotencyKey, ledgerKey));
+  return withTx(ctx.mongo, async () => {
+    const tx = ctx.db;
+    const existing = await tx.WalletEntry.findOne({ idempotencyKey: ledgerKey }).lean();
     if (existing) {
       if (existing.customerId !== customerId) throw conflict('Idempotency key was used for another customer', 'idempotency_conflict');
       return toWalletEntry(existing);
     }
-    const [cust] = await tx.select({ name: customers.name }).from(customers).where(eq(customers.id, customerId));
+    const cust = await tx.Customer.findById(customerId, { name: 1 }).lean();
     if (!cust) throw notFound('Customer');
     const now = ctx.clock.now();
     const { entry } = await postEntry(tx, {

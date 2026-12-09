@@ -2,12 +2,11 @@
  * Consumer app API (/api/app/...). All changes respect the order cutoff: before 20:00 IST they
  * apply from tomorrow, after it from the day after tomorrow. Responses carry the effectiveDate.
  */
-import { eq } from 'drizzle-orm';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { customers } from '../../db/schema.js';
 import type { Ctx } from '../../context.js';
 import { badRequest } from '../../lib/errors.js';
+import { claimKey, completeKey, idemKey, releaseKey } from '../../lib/idempotency.js';
 import { p, q } from '../../lib/http.js';
 import { addDays, cutoffInstant, daysBetween, istDate, ISO_DATE, toIstIso } from '../../lib/time.js';
 import { parse } from '../../lib/validate.js';
@@ -35,6 +34,26 @@ import { listEntries } from '../wallet/service.js';
 export async function consumerRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }) {
   const me = { preHandler: app.auth('customer') };
 
+  /**
+   * Creates that a retry could repeat (new plan, add-on, complaint) run once per Idempotency-Key.
+   * The key is scoped to the customer, so one customer's key never matches another's.
+   */
+  async function once<T>(req: FastifyRequest, scope: string, fn: () => Promise<T>): Promise<T> {
+    const key = idemKey(req.headers as Record<string, unknown>, req.body as { idempotencyKey?: unknown } | undefined);
+    if (!key) return fn();
+    const k = `${req.actor.id}:${key}`;
+    const claim = await claimKey<T>(ctx.db, ctx.clock.now(), scope, k);
+    if (!claim.claimed) return claim.response;
+    try {
+      const result = await fn();
+      await completeKey(ctx.db, scope, k, result);
+      return result;
+    } catch (e) {
+      await releaseKey(ctx.db, scope, k);
+      throw e;
+    }
+  }
+
   app.get('/app/me', me, async (req) => getCustomer(ctx, req.actor.id));
   app.patch('/app/me', me, async (req) => {
     const b = parse(
@@ -50,7 +69,7 @@ export async function consumerRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
         .partial(),
       req.body ?? {},
     );
-    if (Object.keys(b).length) await ctx.db.update(customers).set(b).where(eq(customers.id, req.actor.id));
+    if (Object.keys(b).length) await ctx.db.Customer.updateOne({ _id: req.actor.id }, { $set: b });
     return getCustomer(ctx, req.actor.id);
   });
 
@@ -73,7 +92,7 @@ export async function consumerRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
   app.get('/app/offers', me, async () => activeOffers(ctx));
 
   app.get('/app/subscriptions', me, async (req) => listSubscriptions(ctx, req.actor.id));
-  app.post('/app/subscriptions', me, async (req) => createSubscription(ctx, req.actor.id, req.body));
+  app.post('/app/subscriptions', me, async (req) => once(req, 'app.subscription', () => createSubscription(ctx, req.actor.id, req.body)));
   app.patch('/app/subscriptions/:id', me, async (req) => updateSubscription(ctx, req.actor.id, p(req).id, req.body));
   app.delete('/app/subscriptions/:id', me, async (req) => cancelSubscription(ctx, req.actor.id, p(req).id));
   app.post('/app/subscriptions/:id/skip', me, async (req) => {
@@ -86,7 +105,7 @@ export async function consumerRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
     return pauseRange(ctx, req.actor.id, p(req).id, b.from, b.to);
   });
   app.post('/app/subscriptions/:id/resume', me, async (req) => resume(ctx, req.actor.id, p(req).id));
-  app.post('/app/add-ons', me, async (req) => addOn(ctx, req.actor.id, req.body, 'customer'));
+  app.post('/app/add-ons', me, async (req) => once(req, 'app.addon', () => addOn(ctx, req.actor.id, req.body, 'customer')));
 
   app.get('/app/wallet', me, async (req) => {
     const c = await getCustomer(ctx, req.actor.id);
@@ -129,5 +148,5 @@ export async function consumerRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
   app.post('/app/scratch-cards/:id/scratch', me, async (req) => scratchCard(ctx, req.actor.id, p(req).id));
 
   app.get('/app/complaints', me, async (req) => listComplaints(ctx, undefined, req.actor.id));
-  app.post('/app/complaints', me, async (req) => createComplaint(ctx, req.actor.id, req.body));
+  app.post('/app/complaints', me, async (req) => once(req, 'app.complaint', () => createComplaint(ctx, req.actor.id, req.body)));
 }

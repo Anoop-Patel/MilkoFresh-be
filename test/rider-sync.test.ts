@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { customers, orders, riderSyncEvents, walletEntries } from '../src/db/schema.js';
 import { ist, setup, TODAY, type TestEnv } from './helpers.js';
 
 let env: TestEnv;
@@ -17,14 +15,14 @@ async function start(hhmm: string) {
   const route = await env.req('GET', '/api/rider/route', { token, headers: { 'x-device-time': iso(at(hhmm)) } });
   expect(route.status).toBe(200);
   const stops = route.body.stops as { orderId: string; customerId: string }[];
-  const aliceOrder = stops.find((s) => s.customerId === env.fx.alice.id)!.orderId;
-  const bobOrder = stops.find((s) => s.customerId === env.fx.bob.id)!.orderId;
+  const aliceOrder = stops.find((s) => s.customerId === env.fx.alice._id)!.orderId;
+  const bobOrder = stops.find((s) => s.customerId === env.fx.bob._id)!.orderId;
   return { token, aliceOrder, bobOrder };
 }
 
-const balance = async () => (await env.ctx.db.select().from(customers).where(eq(customers.id, env.fx.alice.id)))[0].walletBalance;
-const charges = async (orderId: string) => env.ctx.db.select().from(walletEntries).where(eq(walletEntries.orderId, orderId));
-const orderRow = async (id: string) => (await env.ctx.db.select().from(orders).where(eq(orders.id, id)))[0];
+const balance = async () => (await env.ctx.db.Customer.findById(env.fx.alice._id).lean())!.walletBalance;
+const charges = async (orderId: string) => env.ctx.db.WalletEntry.find({ orderId }).lean();
+const orderRow = async (id: string) => (await env.ctx.db.Order.findById(id).lean())!;
 
 describe('rider stop actions', () => {
   it('accepts before the lockout, charges once, and treats a replayed actionId as a duplicate', async () => {
@@ -119,7 +117,7 @@ describe('rider stop actions', () => {
     expect(events.body[0]).toMatchObject({ riderName: 'Test Rider', customerName: 'Alice Test', queuedOffline: false });
     const only = await env.req('GET', `/api/admin/sync-events?date=${TODAY}&decision=duplicate`, { token: admin });
     expect(only.body).toHaveLength(1);
-    expect(await env.ctx.db.select().from(riderSyncEvents).where(and(eq(riderSyncEvents.orderId, aliceOrder)))).toHaveLength(3);
+    expect(await env.ctx.db.RiderSyncEvent.countDocuments({ orderId: aliceOrder })).toBe(3);
   });
 
   it('rejects an order that is not on the rider route and validates the payload', async () => {

@@ -3,15 +3,13 @@
  * alternate days, custom weekdays), skips, vacation pauses and one-off add-ons.
  * Pure functions over a preloaded "world" so one load can serve a date range.
  */
-import { and, gte, inArray, lte, ne } from 'drizzle-orm';
-import type { Db } from '../../db/client.js';
-import { addOns, customers, products, skips, subscriptions } from '../../db/schema.js';
+import type { AddOnDoc, CustomerDoc, Models, ProductDoc, SubscriptionDoc } from '../../db/models.js';
 import { daysBetween, weekday } from '../../lib/time.js';
 
-export type SubRow = typeof subscriptions.$inferSelect;
-export type ProductRow = typeof products.$inferSelect;
-export type CustomerRow = typeof customers.$inferSelect;
-type AddOnRow = typeof addOns.$inferSelect;
+export type SubRow = SubscriptionDoc;
+export type ProductRow = ProductDoc;
+export type CustomerRow = CustomerDoc;
+type AddOnRow = AddOnDoc;
 
 /** Would the frequency put a delivery on this date (ignoring skips and pauses)? */
 export function frequencyMatches(sub: Pick<SubRow, 'frequency' | 'startDate'>, date: string): boolean {
@@ -76,34 +74,17 @@ export interface World {
 }
 
 /** Load everything needed to project orders for dates in [from, to] */
-export async function loadWorld(db: Db, from: string, to: string, customerIds?: string[]): Promise<World> {
-  const custFilter = customerIds ? inArray(customers.id, customerIds) : undefined;
-  const custRows = await db.select().from(customers).where(custFilter);
-  const subRows = await db
-    .select()
-    .from(subscriptions)
-    .where(
-      and(
-        ne(subscriptions.status, 'cancelled'),
-        lte(subscriptions.startDate, to),
-        customerIds ? inArray(subscriptions.customerId, customerIds) : undefined,
-      ),
-    );
-  const subIds = subRows.map((s) => s.id);
-  const skipRows = subIds.length
-    ? await db
-        .select({ subscriptionId: skips.subscriptionId, date: skips.date })
-        .from(skips)
-        .where(and(inArray(skips.subscriptionId, subIds), gte(skips.date, from), lte(skips.date, to)))
-    : [];
-  const addOnRows = await db
-    .select()
-    .from(addOns)
-    .where(and(gte(addOns.date, from), lte(addOns.date, to), customerIds ? inArray(addOns.customerId, customerIds) : undefined));
-  const prodRows = await db.select().from(products);
+export async function loadWorld(db: Models, from: string, to: string, customerIds?: string[]): Promise<World> {
+  const byCust = customerIds ? { customerId: { $in: customerIds } } : {};
+  const custRows = await db.Customer.find(customerIds ? { _id: { $in: customerIds } } : {}).lean();
+  const subRows = await db.Subscription.find({ status: { $ne: 'cancelled' }, startDate: { $lte: to }, ...byCust }).lean();
+  const subIds = subRows.map((s) => s._id);
+  const skipRows = subIds.length ? await db.Skip.find({ subscriptionId: { $in: subIds }, date: { $gte: from, $lte: to } }, { subscriptionId: 1, date: 1 }).lean() : [];
+  const addOnRows = await db.AddOn.find({ date: { $gte: from, $lte: to }, ...byCust }).lean();
+  const prodRows = await db.Product.find().lean();
   return {
-    customers: new Map(custRows.map((c) => [c.id, c])),
-    products: new Map(prodRows.map((p) => [p.id, p])),
+    customers: new Map(custRows.map((c) => [c._id, c])),
+    products: new Map(prodRows.map((p) => [p._id, p])),
     subs: subRows,
     skipKeys: new Set(skipRows.map((s) => `${s.subscriptionId}|${s.date}`)),
     addOns: addOnRows,
@@ -118,10 +99,10 @@ export function projectDate(world: World, date: string, opts: { requireRider?: b
   const requireRider = opts.requireRider ?? true;
   const byCustomer = new Map<string, ProjectedOrder>();
   const get = (c: CustomerRow) => {
-    let o = byCustomer.get(c.id);
+    let o = byCustomer.get(c._id);
     if (!o) {
-      o = { customerId: c.id, riderId: c.riderId, routeSequence: c.routeSequence ?? 0, paymentMode: c.paymentMode, items: [], amount: 0, held: [] };
-      byCustomer.set(c.id, o);
+      o = { customerId: c._id, riderId: c.riderId, routeSequence: c.routeSequence ?? 0, paymentMode: c.paymentMode, items: [], amount: 0, held: [] };
+      byCustomer.set(c._id, o);
     }
     return o;
   };
@@ -130,11 +111,11 @@ export function projectDate(world: World, date: string, opts: { requireRider?: b
     const p = world.products.get(s.productId);
     if (!c || !p || (requireRider && !c.riderId)) continue;
     if (s.status === 'cancelled' || !frequencyMatches(s, date)) continue;
-    const skipped = world.skipKeys.has(`${s.id}|${date}`);
+    const skipped = world.skipKeys.has(`${s._id}|${date}`);
     if (inPause(s, date) || skipped) {
       get(c).held.push({
-        subscriptionId: s.id,
-        productId: p.id,
+        subscriptionId: s._id,
+        productId: p._id,
         productName: p.name,
         unit: p.unit,
         qty: s.quantity,
@@ -145,13 +126,13 @@ export function projectDate(world: World, date: string, opts: { requireRider?: b
     }
     if (!p.isActive) continue;
     get(c).items.push({
-      productId: p.id,
+      productId: p._id,
       productName: p.name,
       unit: p.unit,
       qty: s.quantity,
       unitPrice: unitPriceFor(s, p, date),
       addOn: false,
-      subscriptionId: s.id,
+      subscriptionId: s._id,
       returnable: p.returnableBottle,
     });
   }
@@ -161,7 +142,7 @@ export function projectDate(world: World, date: string, opts: { requireRider?: b
     const p = world.products.get(a.productId);
     if (!c || !p || !p.isActive || (requireRider && !c.riderId)) continue;
     get(c).items.push({
-      productId: p.id,
+      productId: p._id,
       productName: p.name,
       unit: p.unit,
       qty: a.qty,
@@ -176,7 +157,7 @@ export function projectDate(world: World, date: string, opts: { requireRider?: b
   return out.sort((a, b) => (a.riderId ?? '').localeCompare(b.riderId ?? '') || a.routeSequence - b.routeSequence);
 }
 
-export async function projectOrders(db: Db, date: string, customerIds?: string[]) {
+export async function projectOrders(db: Models, date: string, customerIds?: string[]) {
   return projectDate(await loadWorld(db, date, date, customerIds), date);
 }
 

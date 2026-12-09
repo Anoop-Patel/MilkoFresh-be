@@ -1,6 +1,4 @@
-import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { auditEvents, customers, walletEntries } from '../src/db/schema.js';
 import { ist, setup, TODAY, type TestEnv } from './helpers.js';
 
 let env: TestEnv;
@@ -55,24 +53,24 @@ describe('manual wallet adjustment', () => {
     env = await setup(ist(TODAY, '10:00'));
     const token = await env.adminToken();
     const body = { direction: 'credit', amount: 2500, reason: 'Goodwill', idempotencyKey: 'adj-1' };
-    const a = await env.req('POST', `/api/admin/customers/${env.fx.alice.id}/wallet/adjustments`, { token, body, headers: { 'idempotency-key': 'adj-1' } });
-    const b = await env.req('POST', `/api/admin/customers/${env.fx.alice.id}/wallet/adjustments`, { token, body, headers: { 'idempotency-key': 'adj-1' } });
+    const a = await env.req('POST', `/api/admin/customers/${env.fx.alice._id}/wallet/adjustments`, { token, body, headers: { 'idempotency-key': 'adj-1' } });
+    const b = await env.req('POST', `/api/admin/customers/${env.fx.alice._id}/wallet/adjustments`, { token, body, headers: { 'idempotency-key': 'adj-1' } });
     expect(a.status).toBe(200);
     expect(b.body).toEqual(a.body);
     expect(a.body).toMatchObject({ type: 'credit', amount: 2500, balanceAfter: 52500, reason: 'Goodwill', createdBy: 'admin' });
-    const [c] = await env.ctx.db.select().from(customers).where(eq(customers.id, env.fx.alice.id));
+    const c = (await env.ctx.db.Customer.findById(env.fx.alice._id).lean())!;
     expect(c.walletBalance).toBe(52500);
-    const ledger = await env.ctx.db.select().from(walletEntries).where(eq(walletEntries.customerId, env.fx.alice.id));
+    const ledger = await env.ctx.db.WalletEntry.find({ customerId: env.fx.alice._id }).lean();
     expect(ledger.reduce((s, e) => s + e.amount, 0)).toBe(c.walletBalance); // balance == sum(ledger)
-    expect(await env.ctx.db.select().from(auditEvents).where(eq(auditEvents.action, 'wallet.adjust'))).toHaveLength(1);
+    expect(await env.ctx.db.Audit.countDocuments({ action: 'wallet.adjust' })).toBe(1);
   });
 
   it('refuses a debit larger than the balance and a missing reason', async () => {
     env = await setup(ist(TODAY, '10:00'));
     const token = await env.adminToken();
-    const debit = await env.req('POST', `/api/admin/customers/${env.fx.alice.id}/wallet/adjustments`, { token, body: { direction: 'debit', amount: 999999, reason: 'x', idempotencyKey: 'adj-2' } });
+    const debit = await env.req('POST', `/api/admin/customers/${env.fx.alice._id}/wallet/adjustments`, { token, body: { direction: 'debit', amount: 999999, reason: 'x', idempotencyKey: 'adj-2' } });
     expect(debit.status).toBe(400);
-    const noReason = await env.req('POST', `/api/admin/customers/${env.fx.alice.id}/wallet/adjustments`, { token, body: { direction: 'credit', amount: 100, reason: '', idempotencyKey: 'adj-3' } });
+    const noReason = await env.req('POST', `/api/admin/customers/${env.fx.alice._id}/wallet/adjustments`, { token, body: { direction: 'credit', amount: 100, reason: '', idempotencyKey: 'adj-3' } });
     expect(noReason.body.message).toContain('A reason is required');
   });
 });
@@ -91,7 +89,7 @@ describe('contract shapes', () => {
     expect(list.body.items[0]).toMatchObject({ name: 'Alice Test', walletBalance: 50000, paymentMode: 'wallet', dailySubscriptionCost: 3500, riderName: 'Test Rider', subscriptions: [{ status: 'active', frequency: { type: 'daily' } }] });
     const today = await env.req('GET', '/api/admin/deliveries/today', { token });
     expect(today.body).toMatchObject({ date: TODAY, locked: false, lockoutAt: '2026-12-08T07:00:00+05:30', routes: [{ total: 2, pending: 2, delivered: 0 }] });
-    const orders = await env.req('GET', `/api/admin/customers/${env.fx.alice.id}/orders`, { token });
+    const orders = await env.req('GET', `/api/admin/customers/${env.fx.alice._id}/orders`, { token });
     expect(orders.body.map((o: { status: string }) => o.status).slice(0, 3)).toEqual(['scheduled', 'scheduled', 'pending']);
   });
 });
