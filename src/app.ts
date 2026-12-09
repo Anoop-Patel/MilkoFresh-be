@@ -57,6 +57,7 @@ export async function buildApp(ctx: Ctx, opts: { logger?: boolean } = {}) {
   app.setNotFoundHandler((req, reply) =>
     reply.status(404).send({ status: 404, code: 'no_route', message: `No route for ${req.method} ${req.url.split('?')[0]}` }),
   );
+  app.get('/', async () => ({ service: 'MilkoFresh API', health: '/api/health', docs: 'See README.md in the MilkoFresh-be repository' }));
 
   await app.register(
     async (api) => {

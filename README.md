@@ -81,6 +81,15 @@ Run the admin with `npm run dev` (port 5173). CORS allows `http://localhost:5173
 | `DEMO_MODE` | `true` outside production, `false` in production | Fixed test OTP and auto demo data. Set `true` on the hosted take-home so reviewers can log in. |
 | `JWT_EXPIRES_IN` | `12h` | |
 
+## Deploy on Vercel
+
+`api/index.js` wraps the same app as a serverless function and `vercel.json` sends every path to it. Vercel runs `npm run build` before deploying.
+
+1. Under Project → Settings → Environment Variables, set `MONGODB_URI`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `JWT_SECRET` (a long random string), `DEMO_MODE=true` and `CORS_ORIGIN` (the admin URL plus `http://localhost:5173`).
+2. In MongoDB Atlas → Network Access, allow `0.0.0.0/0`. Vercel has no fixed IP.
+3. Load demo data once from your computer with `npm run db:seed`, using the same `MONGODB_URI`. The function never seeds, because seeding takes longer than a function is allowed to run.
+4. Redeploy, then open `/api/health`.
+
 ## Architecture
 
 ```
