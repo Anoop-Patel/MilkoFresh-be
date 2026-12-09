@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
 import type { Ctx } from './context.js';
 import { AppError } from './lib/errors.js';
 import authPlugin from './plugins/auth.js';
+import { registerRateLimit } from './plugins/rate-limit.js';
 import { consumerRoutes } from './modules/app/routes.js';
 import { auditRoutes } from './modules/audit/routes.js';
 import { authRoutes } from './modules/auth/routes.js';
@@ -25,6 +26,7 @@ export async function buildApp(ctx: Ctx, opts: { logger?: boolean } = {}) {
   const app = Fastify({
     logger: opts.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
     bodyLimit: 1_048_576,
+    trustProxy: ctx.config.trustProxy,
   });
 
   // Clients send Content-Type: application/json even without a body; treat an empty body as {}
@@ -46,9 +48,21 @@ export async function buildApp(ctx: Ctx, opts: { logger?: boolean } = {}) {
     exposedHeaders: ['Content-Disposition'],
   });
   await app.register(authPlugin, { secret: ctx.config.jwtSecret, expiresIn: ctx.config.jwtExpiresIn });
+  await registerRateLimit(app, ctx);
+
+  // Basic hardening headers on every response (the API serves JSON only)
+  app.addHook('onSend', async (_req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+  });
 
   app.setErrorHandler((err: FastifyError | AppError, req, reply) => {
-    if (err instanceof AppError) return reply.status(err.status).send({ status: err.status, code: err.code, message: err.message });
+    if (err instanceof AppError) {
+      const retry = (err as AppError & { retryAfterSeconds?: number }).retryAfterSeconds;
+      if (retry) reply.header('Retry-After', String(retry));
+      return reply.status(err.status).send({ status: err.status, code: err.code, message: err.message, ...(retry ? { retryAfterSeconds: retry } : {}) });
+    }
     const status = (err as FastifyError).statusCode ?? 500;
     if (status < 500) return reply.status(status).send({ status, code: (err as FastifyError).code ?? 'http_error', message: err.message });
     req.log.error(err);

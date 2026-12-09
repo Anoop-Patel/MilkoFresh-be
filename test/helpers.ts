@@ -94,11 +94,11 @@ export interface TestEnv {
   customerToken: (phone?: string) => Promise<string>;
 }
 
-export async function setup(start: Date, opts: { razorpay?: ReturnType<typeof fakeRazorpay>; transactions?: boolean } = {}): Promise<TestEnv> {
+export async function setup(start: Date, opts: { razorpay?: ReturnType<typeof fakeRazorpay>; transactions?: boolean; rateLimit?: boolean } = {}): Promise<TestEnv> {
   const mongo: Mongo = await connectMongo(inject('mongoUri'), { dbName: `t_${randomUUID().slice(0, 12)}`, transactions: opts.transactions });
   const clock = new FakeClock(start);
   const razorpay = opts.razorpay ?? fakeRazorpay();
-  const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: 'test-secret', MONGODB_URI: 'memory' }, { secretFile: null });
+  const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: 'test-secret', MONGODB_URI: 'memory', RATE_LIMIT: opts.rateLimit ? 'true' : 'false' }, { secretFile: null });
   let seed = 7;
   const ctx: Ctx = { db: mongo.models, mongo, clock, config, razorpay, random: () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646 };
   const fx = await fixture(mongo.models, clock.now());

@@ -18,6 +18,10 @@ export interface Config {
   jwtSecret: string;
   jwtExpiresIn: string;
   razorpay: { keyId: string | null; keySecret: string | null; webhookSecret: string | null };
+  /** Per-IP and per-account request limits (stored in MongoDB so they hold across serverless instances). Off only in tests. */
+  rateLimit: boolean;
+  /** Read the client IP from X-Forwarded-For. On automatically on Vercel; set TRUST_PROXY=true behind another proxy. */
+  trustProxy: boolean;
 }
 
 const blank = (v: string | undefined) => (v && v.trim() ? v.trim() : null);
@@ -61,5 +65,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { secretF
       keySecret: blank(env.RAZORPAY_KEY_SECRET),
       webhookSecret: blank(env.RAZORPAY_WEBHOOK_SECRET),
     },
+    rateLimit: blank(env.RATE_LIMIT) ? env.RATE_LIMIT!.trim().toLowerCase() !== 'false' : nodeEnv !== 'test',
+    trustProxy: blank(env.TRUST_PROXY) ? env.TRUST_PROXY!.trim().toLowerCase() === 'true' : !!blank(env.VERCEL),
   };
 }

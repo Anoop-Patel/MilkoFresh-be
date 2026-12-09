@@ -80,6 +80,8 @@ Run the admin with `npm run dev` (port 5173). CORS allows `http://localhost:5173
 | `JWT_SECRET` | auto-generated in dev (`.jwt-secret`) | Required in production |
 | `DEMO_MODE` | `true` outside production, `false` in production | Fixed test OTP and auto demo data. Set `true` on the hosted take-home so reviewers can log in. |
 | `JWT_EXPIRES_IN` | `12h` | |
+| `RATE_LIMIT` | `true` (off only when `NODE_ENV=test`) | Counters are stored in MongoDB (`ratelimits`, TTL) so they hold across serverless instances. Every IP: 300 requests/min. Admin login: 20 per IP and 8 per email per 15 min. OTP request: 20 per IP and 5 per phone per 10 min. OTP verify: 30 per IP and 8 per phone per 10 min. Over the limit the API returns 429 `rate_limited` with `Retry-After`. |
+| `TRUST_PROXY` | `true` on Vercel, otherwise `false` | Read the client IP from `X-Forwarded-For`. Turn on only behind a proxy you control. |
 
 ## Deploy on Vercel
 
