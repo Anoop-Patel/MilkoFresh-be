@@ -6,7 +6,7 @@ MilkoFresh is a daily milk subscription service with three roles (Consumer, Ride
 
 | What | Link |
 | --- | --- |
-| Android APK (Consumer + Rider, one app) | `<APK Google Drive link>` |
+| Android APK (Consumer + Rider, one app) | https://expo.dev/accounts/anoop18/projects/milkofresh/builds/57893811-bdea-4d41-b671-ed8f89c10d98 (open on the phone → **Install**). A copy is also in the Drive folder as `MilkoFresh.apk` |
 | Admin panel (web) | https://milkofreshadmin.vercel.app |
 | Backend API (hosted) | https://milko-fresh-be.vercel.app/api/health |
 | Mobile app repo (Expo React Native) | https://github.com/Anoop-Patel/MilkoFresh-app |
@@ -46,7 +46,7 @@ More test accounts, all OTP `123456`:
 
 ### Install the APK
 
-1. Open the APK link on an Android phone and download `MilkoFresh.apk`.
+1. Open the APK link on an Android phone and tap **Install** (or download `MilkoFresh.apk` from the Drive folder).
 2. Open it. If Android asks, allow **Install unknown apps** for your browser or Files app.
 3. Open **MilkoFresh**. The app already points to the hosted backend, so any network works.
 4. Allow **camera** (proof-of-delivery and complaint photos) and **location** (GPS proof) when asked. Location is used only while the rider marks a stop, never in the background.
