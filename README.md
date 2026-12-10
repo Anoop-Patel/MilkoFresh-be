@@ -1,5 +1,8 @@
 # MilkoFresh backend
 
+> **Reviewers:** links, logins, how to use each role, architecture and the business answers are in [SUBMISSION.md](SUBMISSION.md).
+
+
 Admin, rider and consumer APIs for a daily milk-subscription business.
 
 - Stack: Node 22, TypeScript (strict, ESM), Fastify 5, MongoDB via mongoose, zod and vitest.

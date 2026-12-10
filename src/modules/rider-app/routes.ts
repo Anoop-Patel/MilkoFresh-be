@@ -6,10 +6,12 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Ctx } from '../../context.js';
 import { badRequest } from '../../lib/errors.js';
-import { istDate, lockoutInstant, toIstIso } from '../../lib/time.js';
+import { addDays, istDate, lockoutInstant, toIstIso } from '../../lib/time.js';
 import { parse } from '../../lib/validate.js';
 import { getRider } from '../auth/service.js';
 import { routeStops } from '../deliveries/service.js';
+import { ensureLocks, lockInfo } from '../orders/locks.js';
+import { projectOrders } from '../orders/projection.js';
 import { measureSkew, processAction, type ActionResult } from '../riders/sync.js';
 import { getSettings } from '../settings/store.js';
 
@@ -72,6 +74,45 @@ export async function riderAppRoutes(app: FastifyInstance, { ctx }: { ctx: Ctx }
       offlineSyncGraceMinutes: settings.offlineSyncGraceMinutes,
       stops: await riderStops(r._id, date),
     };
+  });
+
+  /**
+   * Read-only preview of tomorrow's route. Before the cutoff it is projected live from the
+   * subscriptions (so a customer's skip removes the stop at once); after the cutoff it is the
+   * locked list. Stops can only be marked on the day itself, through /rider/route.
+   */
+  app.get('/rider/route/tomorrow', rider, async (req) => {
+    await ensureLocks(ctx);
+    const r = await getRider(ctx, req.actor.id);
+    const date = addDays(istDate(ctx.clock.now()), 1);
+    const lock = await lockInfo(ctx, date);
+    let stops: { customerId: string; customerName: string; address: string; items: { productName: string; unit: string; qty: number }[] }[];
+    if (lock.locked) {
+      stops = (await routeStops(ctx, r._id, date)).map((s) => ({
+        customerId: s.customerId,
+        customerName: s.customerName,
+        address: s.address,
+        items: s.items.map((i) => ({ productName: i.productName, unit: i.unit, qty: i.qty })),
+      }));
+    } else {
+      const mine = (await projectOrders(ctx.db, date)).filter((o) => o.riderId === r._id && o.items.length);
+      const custs = new Map((await ctx.db.Customer.find({ _id: { $in: mine.map((o) => o.customerId) } }, { name: 1, address: 1 }).lean()).map((c) => [c._id, c]));
+      stops = mine
+        .sort((a, b) => a.routeSequence - b.routeSequence)
+        .map((o) => ({
+          customerId: o.customerId,
+          customerName: custs.get(o.customerId)?.name ?? '',
+          address: custs.get(o.customerId)?.address ?? '',
+          items: o.items.map((i) => ({ productName: i.productName, unit: i.unit, qty: i.qty })),
+        }));
+    }
+    const load = new Map<string, { productName: string; unit: string; qty: number }>();
+    for (const s of stops)
+      for (const i of s.items) {
+        const k = `${i.productName}|${i.unit}`;
+        load.set(k, { ...i, qty: (load.get(k)?.qty ?? 0) + i.qty });
+      }
+    return { date, routeName: r.routeName, locked: lock.locked, cutoffAt: lock.cutoffAt, serverTime: toIstIso(ctx.clock.now()), stops, load: [...load.values()] };
   });
 
   /** One stop action, sent online */

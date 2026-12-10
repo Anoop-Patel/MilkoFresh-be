@@ -36,3 +36,29 @@ describe('customer creates are idempotent', () => {
     expect(await env.ctx.db.AddOn.countDocuments({ customerId: env.fx.alice._id })).toBe(2);
   });
 });
+
+describe("rider preview of tomorrow's route", () => {
+  it('drops a stop as soon as the customer skips tomorrow before the cutoff', async () => {
+    env = await setup(ist(TODAY, '18:00'));
+    const rider = await env.riderToken();
+    const before = await env.req('GET', '/api/rider/route/tomorrow', { token: rider });
+    expect(before.status).toBe(200);
+    expect(before.body.locked).toBe(false);
+    expect(before.body.stops.map((s: { customerId: string }) => s.customerId)).toContain('c-alice');
+
+    const customer = await env.customerToken('9000000101');
+    const skip = await env.req('POST', '/api/app/subscriptions/s-alice/skip', { token: customer, body: { date: before.body.date } });
+    expect(skip.status).toBeLessThan(300);
+
+    const after = await env.req('GET', '/api/rider/route/tomorrow', { token: rider });
+    expect(after.body.stops.map((s: { customerId: string }) => s.customerId)).not.toContain('c-alice');
+  });
+
+  it('shows the locked list after the cutoff', async () => {
+    env = await setup(ist(TODAY, '20:30'));
+    const res = await env.req('GET', '/api/rider/route/tomorrow', { token: await env.riderToken() });
+    expect(res.status).toBe(200);
+    expect(res.body.locked).toBe(true);
+    expect(res.body.stops.length).toBeGreaterThan(0);
+  });
+});
