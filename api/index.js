@@ -31,6 +31,11 @@ export default async function handler(req, res) {
     console.error(e);
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
+    // Let the browser read this error instead of reporting a bare CORS failure
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.end(JSON.stringify({ status: 500, code: 'boot_failed', message: e instanceof Error ? e.message.split('\n')[0] : 'Server failed to start' }));
   }
 }
